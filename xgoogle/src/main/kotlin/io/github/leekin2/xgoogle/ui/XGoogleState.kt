@@ -49,6 +49,8 @@ data class XGoogleState(
     val update: UpdateStatus = UpdateStatus.IDLE,
     val updateVersion: String = "",
     val assistant: AssistantInfo = AssistantInfo.Loading,
+    val googleMountEnabled: Boolean? = null,
+    val googleMountBusy: Boolean = false,
     val companion: CompanionState = CompanionState.UNKNOWN,
     val iconHidden: Boolean = false,
     val dialog: DialogKind = DialogKind.NONE,
@@ -59,7 +61,7 @@ data class XGoogleState(
     val loading: Boolean = true,
 ) {
     companion object {
-        val featureKeys = listOf(FeaturePolicy.HEY_GOOGLE, FeaturePolicy.GMS, FeaturePolicy.GOOGLE_ENTRY,
+        val featureKeys = listOf(FeaturePolicy.HEY_GOOGLE, FeaturePolicy.HEY_GOOGLE_DSP, FeaturePolicy.GMS, FeaturePolicy.GOOGLE_ENTRY,
             FeaturePolicy.NAVIGATION, FeaturePolicy.LENS,
             FeaturePolicy.WALLET, FeaturePolicy.QUICK_ENTRIES, FeaturePolicy.LIVE_TRANSLATE,
             FeaturePolicy.CIRCLE_VIBRATE, FeaturePolicy.CAMERA_LENS,

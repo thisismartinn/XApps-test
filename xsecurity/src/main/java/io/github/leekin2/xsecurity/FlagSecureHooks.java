@@ -28,6 +28,8 @@ import io.github.libxposed.api.XposedInterface;
  * version never breaks the others.
  */
 final class FlagSecureHooks {
+    private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final ThreadLocal<Boolean> ALLOW_SECURE_DISPLAY = new ThreadLocal<>();
     private final Hooks hooks;
     private final ClassLoader cl;
     private int installedGroups;
@@ -67,14 +69,20 @@ final class FlagSecureHooks {
         final ClassLoader serverCl = ws.getClassLoader();
         Method m = ws.getDeclaredMethod("isSecureLocked");
         hooks.install(m, chain -> {
+            // Fast-path: 99% of windows are not secure; avoid walking the stack unless isSecureLocked() is true.
+            Object original = chain.proceed();
+            if (!Boolean.TRUE.equals(original)) return original;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                boolean keep = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
-                        .walk(frames -> frames.anyMatch(f ->
-                                f.getDeclaringClass() != null &&
-                                f.getDeclaringClass().getClassLoader() == serverCl &&
-                                (f.getMethodName().equals("setInitialSurfaceControlProperties") ||
-                                        f.getMethodName().equals("createSurfaceLocked"))));
-                if (keep) return chain.proceed();
+                boolean keep = WALKER.walk(frames -> frames.limit(12).anyMatch(f -> {
+                    String methodName = f.getMethodName();
+                    if (!"setInitialSurfaceControlProperties".equals(methodName)
+                            && !"createSurfaceLocked".equals(methodName)) {
+                        return false;
+                    }
+                    Class<?> declaring = f.getDeclaringClass();
+                    return declaring != null && declaring.getClassLoader() == serverCl;
+                }));
+                if (keep) return original;
             }
             return false;
         });
@@ -129,8 +137,10 @@ final class FlagSecureHooks {
         field = tmp; intPolicy = asInt;
         XposedInterface.Hooker h = chain -> {
             Object captureArgs = chain.getArg(0);
-            try { if (intPolicy) field.set(captureArgs, 1); else field.set(captureArgs, true); }
-            catch (Throwable ignored) { }
+            if (captureArgs != null) {
+                try { if (intPolicy) field.set(captureArgs, 1); else field.set(captureArgs, true); }
+                catch (Throwable ignored) { }
+            }
             return chain.proceed();
         };
         hookAllByName(scClazz, "nativeCaptureDisplay", h);
@@ -159,6 +169,7 @@ final class FlagSecureHooks {
                 ? "createVirtualDisplay" : "createDisplay";
         Method m = dc.getDeclaredMethod(name, String.class, boolean.class);
         hooks.install(m, chain -> {
+            if (Boolean.FALSE.equals(ALLOW_SECURE_DISPLAY.get())) return chain.proceed();
             Object[] args = chain.getArgs().toArray();
             args[1] = true;
             return chain.proceed(args);
@@ -168,18 +179,27 @@ final class FlagSecureHooks {
     private void hookVirtualDisplayAdapter() throws Throwable {
         Class<?> vda = cl.loadClass("com.android.server.display.VirtualDisplayAdapter");
         hookAllByName(vda, "createVirtualDisplayLocked", chain -> {
-            int caller = (int) chain.getArg(2);
-            if (caller >= 10000 && chain.getArg(1) == null) return chain.proceed(); // not OS, not MediaProjection
-            for (int i = 3; i < chain.getArgs().size(); i++) {
-                Object arg = chain.getArg(i);
-                if (arg instanceof Integer) {
-                    int flags = (Integer) arg | DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE;
-                    Object[] args = chain.getArgs().toArray();
-                    args[i] = flags;
-                    return chain.proceed(args);
+            if (chain.getArgs().size() <= 3 || !(chain.getArg(2) instanceof Integer caller)) return chain.proceed();
+            int appId = caller % 100_000;
+            boolean allowed = appId < 10000 || chain.getArg(1) != null; // OS/system or MediaProjection
+            Boolean previous = ALLOW_SECURE_DISPLAY.get();
+            ALLOW_SECURE_DISPLAY.set(allowed);
+            try {
+                if (!allowed) return chain.proceed();
+                for (int i = 3; i < chain.getArgs().size(); i++) {
+                    Object arg = chain.getArg(i);
+                    if (arg instanceof Integer) {
+                        int flags = (Integer) arg | DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE;
+                        Object[] args = chain.getArgs().toArray();
+                        args[i] = flags;
+                        return chain.proceed(args);
+                    }
                 }
+                return chain.proceed();
+            } finally {
+                if (previous == null) ALLOW_SECURE_DISPLAY.remove();
+                else ALLOW_SECURE_DISPLAY.set(previous);
             }
-            return chain.proceed();
         });
     }
 

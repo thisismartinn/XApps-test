@@ -20,6 +20,7 @@ public final class CompanionInstaller {
      * builds mount module files only through a mount metamodule, and without one nothing shows up.
      */
     private static final String MOUNTED="/proc/1/root/product/etc/permissions/xgoogle-hyperos.xml";
+    private static volatile Integer cachedBundledVersion;
     /**
      * MISSING, DISABLED, PENDING, READY, OUTDATED when the installed one is older than the bundled
      * one, or NOT_MOUNTED when it is installed but its files are not on the system.
@@ -31,39 +32,91 @@ public final class CompanionInstaller {
                 +"if [ -f \"$u/disable\" ] || [ -f \"$u/remove\" ]; then echo DISABLED; else echo PENDING; fi; "
                 +"elif [ ! -f \"$d/module.prop\" ]; then echo $old; "
                 +"elif [ -f \"$d/disable\" ] || [ -f \"$d/remove\" ]; then echo DISABLED; "
-                +"else echo \"READY $(sed -n 's/^versionCode=//p' \"$d/module.prop\") $([ -f "+MOUNTED+" ] && echo mounted)\"; fi",20).trim();
-        String[] last = output.substring(output.lastIndexOf('\n') + 1).trim().split(" ");
+                +"else vc=$(sed -n 's/^versionCode=//p' \"$d/module.prop\" | head -n 1 | tr -d '\\r'); "
+                +"[ -n \"$vc\" ] || vc=unknown; "
+                +"m=$([ -f "+MOUNTED+" ] && echo mounted || echo unmounted); "
+                +"echo \"READY $vc $m\"; fi", 20).trim();
+        String[] last = output.substring(output.lastIndexOf('\n') + 1).trim().split("\\s+");
         String state = last[0];
         if ("OLD".equals(state)) return "OUTDATED";
         if (!java.util.Set.of("MISSING", "DISABLED", "PENDING", "READY").contains(state))
             throw new java.io.IOException("Companion module state unreadable");
-        if ("READY".equals(state) && last.length > 1) {
-            try { if (Integer.parseInt(last[1].trim()) < bundledVersion(context)) return "OUTDATED"; }
-            catch (NumberFormatException unreadable) { /* an unreadable version is not reported as outdated */ }
-            if (last.length < 3) return "NOT_MOUNTED";
+        if ("READY".equals(state)) {
+            if (last.length > 1) {
+                try { if (Integer.parseInt(last[1].trim()) < bundledVersion(context)) return "OUTDATED"; }
+                catch (NumberFormatException unreadable) { /* an unreadable version is not reported as outdated */ }
+            }
+            if (last.length < 3 || !"mounted".equals(last[2])) return "NOT_MOUNTED";
         }
         return state;
     }
+    private static final String GOOGLE_MOUNT_OFF = "/data/adb/xapps_google_mount_off";
+    private static final String GOOGLE_MOUNT_AVAILABLE = """
+            d=%s
+            mount_available() {
+                [ -f "$d/module.prop" ] && [ ! -e "$d/remove" ] && [ ! -e "$d/disable" ] &&
+                    grep -q apply_google_mount_choice "$d/post-fs-data.sh" &&
+                    { [ -f "$d/system/priv-app/GoogleQuickSearchBox/base.apk" ] ||
+                      [ -f "$d/google-app-off/base.apk" ]; }
+            }
+            """.formatted(DIR);
+
+    /** The switch controls the APK copy managed by XApps, independently of ROM copies and updates. */
+    public static Boolean googleMountEnabled() throws Exception {
+        String result = run(GOOGLE_MOUNT_AVAILABLE + """
+                if ! mount_available; then echo unavailable
+                elif [ -e %s ]; then echo off
+                else echo on
+                fi
+                """.formatted(GOOGLE_MOUNT_OFF), 20).trim();
+        return switch (result.substring(result.lastIndexOf('\n') + 1)) {
+            case "on" -> true;
+            case "off" -> false;
+            case "unavailable" -> null;
+            default -> throw new java.io.IOException("Google mount state unreadable");
+        };
+    }
+
+    public static void setGoogleMountEnabled(boolean enabled) throws Exception {
+        run(GOOGLE_MOUNT_AVAILABLE + "mount_available || exit 1\n"
+                + (enabled ? "rm -f " : "touch ") + GOOGLE_MOUNT_OFF, 20);
+    }
+
     /** versionCode of the companion module packed into the APK. */
     static int bundledVersion(Context context) throws java.io.IOException {
+        Integer cached = cachedBundledVersion;
+        if (cached != null) return cached;
         try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(context.getAssets().open(ASSET))) {
             for (java.util.zip.ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
                 if (!"module.prop".equals(entry.getName())) continue;
-                for (String line : new String(zip.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).split("\n"))
-                    if (line.startsWith("versionCode=")) return Integer.parseInt(line.substring(12).trim());
+                for (String line : new String(zip.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                    if (line.startsWith("versionCode=")) {
+                        try {
+                            int version = Integer.parseInt(line.substring(12).trim());
+                            cachedBundledVersion = version;
+                            return version;
+                        } catch (NumberFormatException invalid) {
+                            throw new java.io.IOException("Invalid bundled companion version", invalid);
+                        }
+                    }
+                }
             }
         }
         throw new java.io.IOException("Bundled companion version missing");
     }
     public static void install(Context context) throws Exception {
         Path zip=context.getCacheDir().toPath().resolve(ASSET);
-        try (InputStream source=context.getAssets().open(ASSET)) { Files.copy(source,zip,java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
-        String quoted="'"+zip.toString().replace("'","'\\''")+"'";
-        // Some KernelSU-Next / SukiSU builds keep ksud at /data/adb/ksud.
-        run("if [ -x /data/adb/ksu/bin/ksud ]; then /data/adb/ksu/bin/ksud module install "+quoted+"; "
-                +"elif [ -x /data/adb/ksud ]; then /data/adb/ksud module install "+quoted+"; "
-                +"elif [ -x /data/adb/apd ]; then /data/adb/apd module install "+quoted+"; "
-                +"else magisk --install-module "+quoted+"; fi",120);
+        try {
+            try (InputStream source=context.getAssets().open(ASSET)) { Files.copy(source,zip,java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
+            String quoted="'"+zip.toString().replace("'","'\\''")+"'";
+            // Some KernelSU-Next / SukiSU builds keep ksud at /data/adb/ksud.
+            run("if [ -x /data/adb/ksu/bin/ksud ]; then /data/adb/ksu/bin/ksud module install "+quoted+"; "
+                    +"elif [ -x /data/adb/ksud ]; then /data/adb/ksud module install "+quoted+"; "
+                    +"elif [ -x /data/adb/apd ]; then /data/adb/apd module install "+quoted+"; "
+                    +"else magisk --install-module "+quoted+"; fi",120);
+        } finally {
+            try { Files.deleteIfExists(zip); } catch (java.io.IOException ignored) { }
+        }
         // Grant the Google apps their permissions now rather than at the next boot. The module
         // waits in modules_update until then; a failure here must not fail the install.
         try {
@@ -73,18 +126,25 @@ public final class CompanionInstaller {
             android.util.Log.w("XGoogle", "Google permissions are granted at the next boot instead", failure);
         }
     }
+    private static int currentUserId() {
+        return android.os.Process.myUid() / 100_000;
+    }
+
     /**
      * HyperOS: point the native double-press-power function at the default wallet
      * (launch_QAW_wallet), remembering the previous choice so turning it off restores it.
      */
     public static void applyHyperOsWalletPower(boolean enabled) throws Exception {
         String saved="/data/adb/xgoogle_double_click_power_key";
-        if (enabled) run("cur=$(settings get system double_click_power_key); "
-                +"[ \"$cur\" = launch_QAW_wallet ] || echo \"$cur\" > "+saved+" && "
-                +"settings put system double_click_power_key launch_QAW_wallet",20);
-        // Keep the saved choice until it is really back in place.
-        else run("prev=$(cat "+saved+" 2>/dev/null); [ -n \"$prev\" ] && [ \"$prev\" != null ] || prev=none; "
-                +"settings put system double_click_power_key \"$prev\" && rm -f "+saved,20);
+        int user=currentUserId();
+        if (enabled) run("cur=$(settings --user "+user+" get system double_click_power_key 2>/dev/null | head -n 1 | tr -d '\\r'); "
+                +"{ [ \"$cur\" = launch_QAW_wallet ] || printf '%s\\n' \"$cur\" > "+saved+"; } && "
+                +"settings --user "+user+" put system double_click_power_key launch_QAW_wallet",20);
+        // Restore only if a backup exists and double-press still points at Wallet, so stock/manual choices stay intact.
+        else run("if [ -f "+saved+" ]; then "
+                +"if [ \"$(settings --user "+user+" get system double_click_power_key 2>/dev/null | head -n 1 | tr -d '\\r')\" = launch_QAW_wallet ]; then "
+                +"prev=$(head -n 1 "+saved+" 2>/dev/null | tr -d '\\r'); [ -n \"$prev\" ] && [ \"$prev\" != null ] || prev=none; "
+                +"settings --user "+user+" put system double_click_power_key \"$prev\"; fi; rm -f "+saved+"; fi",20);
     }
     /**
      * HyperOS: the companion routes the nav-handle long press to Google on every boot. While
@@ -92,13 +152,14 @@ public final class CompanionInstaller {
      */
     public static void applyHyperOsNavigationKey(boolean enabled) throws Exception {
         String backup="/data/adb/xgoogle_keys_backup", off="/data/adb/xgoogle_nav_off";
+        int user=currentUserId();
         if (enabled) run("rm -f "+off+" && if [ -f "+backup+" ]; then "
-                +"settings put system long_press_home_key launch_google_search; fi",20);
+                +"settings --user "+user+" put system long_press_home_key launch_google_search; fi",20);
         else run("touch "+off+" && if [ -f "+backup+" ] && "
-                +"[ \"$(settings get system long_press_home_key)\" = launch_google_search ]; then "
-                +"home=$(sed -n 's/^home=//p' "+backup+"); "
-                +"if [ -z \"$home\" ] || [ \"$home\" = null ]; then settings delete system long_press_home_key; "
-                +"else settings put system long_press_home_key \"$home\"; fi; fi",20);
+                +"[ \"$(settings --user "+user+" get system long_press_home_key 2>/dev/null | head -n 1 | tr -d '\\r')\" = launch_google_search ]; then "
+                +"home=$(sed -n 's/^home=//p' "+backup+" 2>/dev/null | head -n 1 | tr -d '\\r'); "
+                +"if [ -z \"$home\" ] || [ \"$home\" = null ]; then settings --user "+user+" delete system long_press_home_key; "
+                +"else settings --user "+user+" put system long_press_home_key \"$home\"; fi; fi",20);
     }
     /**
      * HyperOS: the companion routes the power-key long press to Google on every boot. While the
@@ -106,12 +167,66 @@ public final class CompanionInstaller {
      */
     public static void applyHyperOsPowerKey(boolean enabled) throws Exception {
         String backup="/data/adb/xgoogle_keys_backup", off="/data/adb/xgoogle_power_off";
+        int user=currentUserId();
         if (enabled) run("rm -f "+off+" && if [ -f "+backup+" ]; then "
-                +"settings put system long_press_power_key launch_google_search; fi",20);
-        else run("touch "+off+" && if [ \"$(settings get system long_press_power_key)\" = launch_google_search ]; then "
-                +"power=$(sed -n 's/^power=//p' "+backup+" 2>/dev/null); "
+                +"settings --user "+user+" put system long_press_power_key launch_google_search; fi",20);
+        else run("touch "+off+" && if [ \"$(settings --user "+user+" get system long_press_power_key 2>/dev/null | head -n 1 | tr -d '\\r')\" = launch_google_search ]; then "
+                +"power=$(sed -n 's/^power=//p' "+backup+" 2>/dev/null | head -n 1 | tr -d '\\r'); "
                 +"if [ -z \"$power\" ] || [ \"$power\" = null ]; then power=launch_voice_assistant; fi; "
-                +"settings put system long_press_power_key \"$power\"; fi",20);
+                +"settings --user "+user+" put system long_press_power_key \"$power\"; fi",20);
+    }
+    /**
+     * HyperOS: toggles Qualcomm hardware DSP (screen-off) Hey Google vs software (screen-on) mode.
+     * Turning it off creates /data/adb/xapps_dsp_off, disables HotwordEnrollment packages, and
+     * restarts the Google app so it immediately falls back to reliable software detection.
+     */
+    public static void applyHyperOsHotwordDsp(boolean enabled) throws Exception {
+        applyHyperOsHotwordDspResult(enabled);
+    }
+
+    /**
+     * HyperOS: toggles Qualcomm hardware DSP (screen-off) Hey Google vs software (screen-on) mode.
+     *
+     * @return {@code true} when enabling DSP requires a device reboot (e.g. DSP APKs were unmounted
+     *         at boot or STHAL/audio state is not active yet), {@code false} if applied immediately.
+     */
+    public static boolean applyHyperOsHotwordDspResult(boolean enabled) throws Exception {
+        String off = "/data/adb/xapps_dsp_off";
+        if (!enabled) {
+            run("touch " + off + " && "
+                    + "for p in com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do "
+                    + "pm disable-user --user 0 \"$p\" >/dev/null 2>&1 || true; done && "
+                    + "am force-stop com.google.android.googlequicksearchbox >/dev/null 2>&1 || true", 20);
+            return false;
+        }
+        String out = run("rm -f " + off + " && "
+                + "adsp=$(getprop ro.xapps.hotword_signal_ops 2>/dev/null); "
+                + "st=$(cat " + DIR + "/audio-state 2>/dev/null); "
+                + "dump=$(dumpsys -t 5 soundtrigger_middleware 2>/dev/null); "
+                + "ok=0; "
+                + "case \"$st\" in prepared:*|already-enabled) "
+                + "  if { [ \"$adsp\" = 0 ] || [ \"$adsp\" = 1 ]; } && "
+                + "     printf '%s\\n' \"$dump\" | grep -E 'supportedModelArch:[[:space:]]*[^[:space:],]+' | grep -Evq '12345678-1234-1234-1234-123456789012|injection'; then ok=1; fi ;; "
+                + "esac; "
+                + "sdk=$(getprop ro.build.version.sdk 2>/dev/null); "
+                + "needs_reboot=0; "
+                + "if [ \"$ok\" = 1 ]; then "
+                + "  for p in com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do "
+                + "    path=$(pm path \"$p\" 2>/dev/null); "
+                + "    if [ -z \"$path\" ]; then needs_reboot=1; continue; fi; "
+                + "    if [ -n \"$sdk\" ] && [ \"$sdk\" -ge 36 ] && ! printf '%s\\n' \"$path\" | grep -Fq '/data/app/'; then needs_reboot=1; fi; "
+                + "    if ! { pm enable --user 0 \"$p\" >/dev/null 2>&1 || pm enable \"$p\" >/dev/null 2>&1; }; then needs_reboot=1; fi; "
+                + "    pm unstop --user 0 \"$p\" >/dev/null 2>&1 || true; "
+                + "    am compat disable 255038118 \"$p\" >/dev/null 2>&1 || true; "
+                + "  done; "
+                + "else "
+                + "  needs_reboot=1; "
+                + "fi; "
+                + "am force-stop com.google.android.googlequicksearchbox >/dev/null 2>&1 || true; "
+                + "if [ \"$needs_reboot\" = 1 ]; then echo DSP_REBOOT; else echo DSP_ACTIVE; fi", 20);
+        String trimmed = out == null ? "" : out.trim();
+        String lastLine = trimmed.substring(trimmed.lastIndexOf('\n') + 1).trim();
+        return !"DSP_ACTIVE".equals(lastLine);
     }
     private CompanionInstaller() {}
 }

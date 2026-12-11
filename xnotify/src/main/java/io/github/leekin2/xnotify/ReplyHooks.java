@@ -11,8 +11,8 @@ import android.graphics.Path;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.ShapeDrawable;
-import android.graphics.drawable.shapes.PathShape;
 import android.graphics.drawable.StateListDrawable;
+import android.graphics.drawable.shapes.PathShape;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -22,6 +22,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.view.ViewParent;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -29,9 +30,14 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import io.github.libxposed.api.XposedInterface;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * HyperOS System UI has its own reply box (miui_remote_input) and action buttons, but only uses
@@ -51,13 +57,63 @@ final class ReplyHooks {
     private static final String WRAPPER = SB + "notification.row.wrapper.NotificationViewWrapper";
     private static final String WRAPPER_INJECTOR = SB + "notification.row.wrapper.NotificationViewWrapperInjector";
 
+    /** View tag keys from the framework's private range. */
+    private static final int TAG_GAP = 0x7f0f_5ee1;
+    private static final int TAG_MATCH_LISTENER = 0x7f0f_5ee2;
+    private static final int TAG_STYLE_TASK = 0x7f0f_5ee3;
+    private static final int TAG_REPLY_GAP = 0x7f0f_5ee4;
+    private static final int TAG_APPLIED_SIZE = 0x7f0f_5ee5;
+    private static final int TAG_STRIP = 0x7f0f_5ee6;
+    private static final int TAG_STRIP_WATCH = 0x7f0f_5ee7;
+
+    /** Xiaomi's own send blue (notification_reply_send_bg_enabled). */
+    private static final int SEND_BLUE = 0xFF0D84FF;
+
+    private static final ViewOutlineProvider OVAL_OUTLINE = new ViewOutlineProvider() {
+        @Override
+        public void getOutline(View v, Outline outline) {
+            outline.setOval(0, 0, v.getWidth(), v.getHeight());
+        }
+    };
+
+    /** Cached MIUI blur methods so ROMs without them do not fail reflection on every view. */
+    private static volatile boolean blurResolved;
+    private static Method blurBgMode, blurBgRadius, blurViewMode;
+
+    /** Cached System UI action chip resource IDs: [bg, text, size, pad]. */
+    private static volatile int[] actionResIds;
+
+    private static final Field MISSING_FIELD;
+    static {
+        try {
+            MISSING_FIELD = ReplyHooks.class.getDeclaredField("TAG");
+        } catch (NoSuchFieldException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static final ClassValue<Field> COLLAPSIBLE_INDENT_FIELD = new ClassValue<>() {
+        @Override
+        protected Field computeValue(Class<?> type) {
+            try {
+                return field(type, "mCollapsibleIndentDimen");
+            } catch (NoSuchFieldException ignored) {
+                return MISSING_FIELD;
+            }
+        }
+    };
+
     /** System UI's layout ids, resolved on first use: [AOSP remote_input, miui_remote_input]. */
     private volatile int[] layouts;
 
     private final XposedInterface xposed;
 
-    ReplyHooks(XposedInterface xposed) {
+    /** False when the bubble button becomes the floating window button instead of going away. */
+    private final boolean hideBubble;
+
+    ReplyHooks(XposedInterface xposed, boolean hideBubble) {
         this.xposed = xposed;
+        this.hideBubble = hideBubble;
     }
 
     void install(ClassLoader loader) {
@@ -65,7 +121,9 @@ final class ReplyHooks {
         try { hookActionButtons(loader); } catch (Throwable t) { error("Action button hook unavailable", t); }
         try { hookSentReply(loader); } catch (Throwable t) { error("Sent reply hook unavailable", t); }
         try { hookCountPill(); } catch (Throwable t) { error("Count pill hook unavailable", t); }
-        try { hookBubbleButton(loader); } catch (Throwable t) { error("Bubble button hook unavailable", t); }
+        if (hideBubble) {
+            try { hookBubbleButton(loader); } catch (Throwable t) { error("Bubble button hook unavailable", t); }
+        }
     }
 
     private XposedInterface.HookBuilder hook(Method method) {
@@ -90,7 +148,14 @@ final class ReplyHooks {
         // Animations, margins and the box background follow this check; keep them on Xiaomi's side.
         Method showMiuiStyle = Class.forName(INJECTOR, false, loader)
                 .getDeclaredMethod("showMiuiStyle", Class.forName(ROW, false, loader));
-        hook(showMiuiStyle).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> true);
+        boolean staticMiuiStyle = Modifier.isStatic(showMiuiStyle.getModifiers());
+        AtomicBoolean miuiStyleInited = new AtomicBoolean(!staticMiuiStyle);
+        hook(showMiuiStyle).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+            if (miuiStyleInited.compareAndSet(false, true)) {
+                try { chain.proceed(); } catch (Throwable ignored) { }
+            }
+            return true;
+        });
 
         // With the Xiaomi style the box fades out the action row by System UI's own id, which
         // Android's templates do not have; fall back to the framework's row.
@@ -100,8 +165,8 @@ final class ReplyHooks {
         hook(actions).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object found = chain.proceed();
             if (found != null || frameworkRow == 0) return found;
-            ViewGroup parent = (ViewGroup) ((View) chain.getThisObject()).getParent();
-            return parent == null ? null : parent.findViewById(frameworkRow);
+            ViewParent parent = ((View) chain.getThisObject()).getParent();
+            return parent instanceof ViewGroup group ? group.findViewById(frameworkRow) : null;
         });
 
         Method finish = remoteInputView.getDeclaredMethod("onFinishInflate");
@@ -122,31 +187,33 @@ final class ReplyHooks {
         hook(tint).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
             View view = (View) chain.getThisObject();
+            Context context = view == null ? null : view.getContext();
+            if (context == null) return result;
             view.setBackground(null);
             // HyperOS picks white or black text per notification (lock screen, wallpaper colours),
             // which need not match the system theme; follow the notification's own text.
-            boolean light = lightInk(view, night(view.getContext()));
+            boolean light = lightInk(view, night(context));
             Object injector = injectorField.get(view);
-            if (injector != null) reshapeBox(miuiBgField.get(injector), view.getContext(), light);
+            if (injector != null) reshapeBox(miuiBgField.get(injector), context, light);
             View content = (View) contentField.get(view);
-            if (content != null) reshapeBox(content.getBackground(), view.getContext(), light);
+            if (content != null) reshapeBox(content.getBackground(), context, light);
             Object edit = editField.get(view);
-            if (edit instanceof TextView) {
-                ((TextView) edit).setTextColor(light ? 0xE6FFFFFF : 0xE6000000);
-                ((TextView) edit).setHintTextColor(light ? 0x99FFFFFF : 0x8C000000);
+            if (edit instanceof TextView tv) {
+                tv.setTextColor(light ? 0xE6FFFFFF : 0xE6000000);
+                tv.setHintTextColor(light ? 0x99FFFFFF : 0x8C000000);
             }
             Object send = sendField.get(view);
-            if (send instanceof ImageView) {
+            if (send instanceof ImageView iv) {
                 // Empty box: dim icon on the frosted grey circle; text typed: white on blue.
-                ((ImageView) send).setBackground(sendBackground(view.getContext(), light));
-                ((ImageView) send).setImageTintList(new ColorStateList(
+                iv.setBackground(sendBackground(context, light));
+                iv.setImageTintList(new ColorStateList(
                         new int[][] {{android.R.attr.state_enabled}, {}},
                         new int[] {0xFFFFFFFF, light ? 0x80FFFFFF : 0x73000000}));
             }
             Object progress = progressField.get(view);
-            if (progress instanceof ProgressBar) {
-                ((ProgressBar) progress).setIndeterminateTintList(ColorStateList.valueOf(light ? 0xE6FFFFFF : 0xCC000000));
-                ((ProgressBar) progress).setBackground(circle(surface(view.getContext(), light, 0x40FFFFFF, 0x33000000, 0x26000000), 0));
+            if (progress instanceof ProgressBar pb) {
+                pb.setIndeterminateTintList(ColorStateList.valueOf(light ? 0xE6FFFFFF : 0xCC000000));
+                pb.setBackground(circle(surface(context, light, 0x40FFFFFF, 0x33000000, 0x26000000), 0));
             }
             return result;
         });
@@ -156,25 +223,27 @@ final class ReplyHooks {
         hook(finish).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
             View view = (View) chain.getThisObject();
-            Context context = view.getContext();
+            Context context = view == null ? null : view.getContext();
+            if (context == null) return result;
+            boolean isNight = night(context);
             Object injector = injectorField.get(view);
-            if (injector != null) reshapeBox(miuiBgField.get(injector), context, night(context));
+            if (injector != null) reshapeBox(miuiBgField.get(injector), context, isNight);
             View content = (View) contentField.get(view);
-            if (content != null) reshapeBox(content.getBackground(), context, night(context));
+            if (content != null) reshapeBox(content.getBackground(), context, isNight);
             View send = (View) sendField.get(view);
             View progress = (View) progressField.get(view);
-            if (send instanceof ImageView) {
-                ((ImageView) send).setImageDrawable(planeIcon(context));
-                ((ImageView) send).setScaleType(ImageView.ScaleType.CENTER);
+            if (send instanceof ImageView iv) {
+                iv.setImageDrawable(planeIcon(context));
+                iv.setScaleType(ImageView.ScaleType.CENTER);
             }
             if (send != null) {
-                send.setBackground(sendBackground(context, night(context)));
+                send.setBackground(sendBackground(context, isNight));
                 frost(send, context);
             }
             // While sending, the spinner turns inside the same frosted circle instead of a bare
             // accent-coloured ring next to the box.
             if (progress != null) {
-                progress.setBackground(circle(night(context) ? 0x40FFFFFF : 0x26000000, 0));
+                progress.setBackground(circle(isNight ? 0x40FFFFFF : 0x26000000, 0));
                 frost(progress, context);
             }
             if (content != null && send != null) matchSendToBox(content, send, progress);
@@ -190,8 +259,8 @@ final class ReplyHooks {
     }
 
     private static void reshapeBox(Object background, Context context, boolean light) {
-        if (!(background instanceof GradientDrawable)) return;
-        GradientDrawable box = (GradientDrawable) ((GradientDrawable) background).mutate();
+        if (!(background instanceof GradientDrawable gd)) return;
+        GradientDrawable box = (GradientDrawable) gd.mutate();
         float dp = context.getResources().getDisplayMetrics().density;
         box.setCornerRadius(100 * dp);
         box.setColor(surface(context, light, 0x1AFFFFFF, 0x26000000, 0x0F000000));
@@ -201,7 +270,7 @@ final class ReplyHooks {
     /** True when the notification around {@code view} draws light (white) text. */
     private static boolean lightInk(View view, boolean fallback) {
         View title = findTitle(view);
-        return title instanceof TextView ? lightInk(((TextView) title).getCurrentTextColor()) : fallback;
+        return title instanceof TextView tv ? lightInk(tv.getCurrentTextColor()) : fallback;
     }
 
     private static boolean lightInk(int color) {
@@ -214,18 +283,15 @@ final class ReplyHooks {
         for (int i = 0; i < 8 && v != null; i++) {
             View title = v.findViewById(android.R.id.title);
             if (title != null) return title;
-            v = v.getParent() instanceof View ? (View) v.getParent() : null;
+            v = v.getParent() instanceof View parent ? parent : null;
         }
         return null;
     }
 
-    /** Xiaomi's own send blue (notification_reply_send_bg_enabled). */
-    private static final int SEND_BLUE = 0xFF0D84FF;
-
     /** Material "send" paper plane, 22dp, tinted by the button state. */
     private static Drawable planeIcon(Context context) {
         float dp = context.getResources().getDisplayMetrics().density;
-        int size = Math.round(22 * dp);
+        int size = Math.max(1, Math.round(22 * dp));
         Path plane = new Path();
         plane.moveTo(2.01f, 21f);
         plane.lineTo(23f, 12f);
@@ -244,7 +310,7 @@ final class ReplyHooks {
     }
 
     private static StateListDrawable sendBackground(Context context, boolean light) {
-        int size = Math.round(40 * context.getResources().getDisplayMetrics().density);
+        int size = Math.max(1, Math.round(40 * context.getResources().getDisplayMetrics().density));
         StateListDrawable states = new StateListDrawable();
         states.addState(new int[] {android.R.attr.state_enabled}, circle(SEND_BLUE, size));
         states.addState(new int[0], circle(surface(context, light, 0x1FFFFFFF, 0x33000000, 0x14000000), size));
@@ -264,36 +330,70 @@ final class ReplyHooks {
     /** Centre the box and the send button on one line, the button as tall as the box. */
     private static void matchSendToBox(View content, View send, View progress) {
         ViewGroup.LayoutParams boxParams = content.getLayoutParams();
-        if (boxParams instanceof LinearLayout.LayoutParams) {
-            ((LinearLayout.LayoutParams) boxParams).gravity = Gravity.CENTER_VERTICAL;
-            content.setLayoutParams(boxParams);
+        if (boxParams instanceof LinearLayout.LayoutParams lp) {
+            lp.gravity = Gravity.CENTER_VERTICAL;
+            content.setLayoutParams(lp);
         }
-        // A size change requested from inside a layout pass can be dropped, which left the circle
-        // a few pixels short of the box; apply it on the next frame instead.
-        content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> v.post(() -> {
-            int size = v.getHeight();
-            if (size <= 0 || (send.getWidth() == size && send.getHeight() == size)) return;
-            square(send, size);
-            if (progress != null) {
+        if (Boolean.TRUE.equals(content.getTag(TAG_MATCH_LISTENER))) return;
+        content.setTag(TAG_MATCH_LISTENER, Boolean.TRUE);
+        Runnable resize = () -> {
+            int size = content.getHeight();
+            if (size <= 0 || send.getVisibility() != View.VISIBLE) return;
+            long targetKey = sizeKey(size, size);
+            if (!Long.valueOf(targetKey).equals(send.getTag(TAG_APPLIED_SIZE))
+                    && (send.getWidth() != size || send.getHeight() != size)) {
+                square(send, size);
+            } else {
+                send.setTag(TAG_APPLIED_SIZE, targetKey);
+            }
+            if (progress != null && !Long.valueOf(targetKey).equals(progress.getTag(TAG_APPLIED_SIZE))) {
                 int inset = Math.round(size * 0.27f);
                 progress.setPadding(inset, inset, inset, inset);
                 square(progress, size);
             }
-        }));
+        };
+        // A size change requested from inside a layout pass can be dropped, which left the circle
+        // a few pixels short of the box; apply it on the next frame instead.
+        content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int size = b - t;
+            if (size <= 0 || send.getVisibility() != View.VISIBLE) return;
+            long targetKey = sizeKey(size, size);
+            if (Long.valueOf(targetKey).equals(send.getTag(TAG_APPLIED_SIZE))) return;
+            if (size == ob - ot && send.getWidth() == size && send.getHeight() == size) return;
+            v.removeCallbacks(resize);
+            v.post(resize);
+        });
+        content.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) { }
+            @Override public void onViewDetachedFromWindow(View v) {
+                v.removeCallbacks(resize);
+            }
+        });
+    }
+
+    private static long sizeKey(int width, int height) {
+        return (((long) width) << 32) | (height & 0xffffffffL);
     }
 
     private static void square(View view, int size) {
+        if (size <= 0) return;
+        long key = sizeKey(size, size);
+        if (Long.valueOf(key).equals(view.getTag(TAG_APPLIED_SIZE))) return;
         ViewGroup.LayoutParams lp = view.getLayoutParams();
         if (lp == null) return;
+        view.setTag(TAG_APPLIED_SIZE, key);
+        boolean changed = lp.width != size || lp.height != size;
         lp.width = size;
         lp.height = size;
-        if (lp instanceof FrameLayout.LayoutParams) ((FrameLayout.LayoutParams) lp).gravity = Gravity.CENTER;
-        view.setMinimumWidth(size);
-        view.setMinimumHeight(size);
-        view.setLayoutParams(lp);
+        if (lp instanceof FrameLayout.LayoutParams flp && flp.gravity != Gravity.CENTER) {
+            flp.gravity = Gravity.CENTER;
+            changed = true;
+        }
+        if (view.getMinimumWidth() != size) view.setMinimumWidth(size);
+        if (view.getMinimumHeight() != size) view.setMinimumHeight(size);
+        if (changed) view.setLayoutParams(lp);
         // The send button's frame may be shorter than the box; let it grow with the button.
-        if (view.getParent() instanceof View) {
-            View frame = (View) view.getParent();
+        if (view.getParent() instanceof View frame) {
             ViewGroup.LayoutParams flp = frame.getLayoutParams();
             if (flp != null && flp.height != ViewGroup.LayoutParams.WRAP_CONTENT && flp.height < size && flp.height >= 0) {
                 flp.height = size;
@@ -307,18 +407,26 @@ final class ReplyHooks {
      * circle; the translucent grey fill sits on top. Skipped where the ROM lacks it.
      */
     private static void frost(View view, Context context) {
-        view.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View v, Outline outline) {
-                outline.setOval(0, 0, v.getWidth(), v.getHeight());
-            }
-        });
+        view.setOutlineProvider(OVAL_OUTLINE);
         view.setClipToOutline(true);
+        if (!blurResolved) {
+            try {
+                blurBgMode = View.class.getMethod("setMiBackgroundBlurMode", int.class);
+                blurBgRadius = View.class.getMethod("setMiBackgroundBlurRadius", int.class);
+                blurViewMode = View.class.getMethod("setMiViewBlurMode", int.class);
+            } catch (Throwable ignored) {
+                blurBgMode = null;
+                blurBgRadius = null;
+                blurViewMode = null;
+            }
+            blurResolved = true;
+        }
+        if (blurBgMode == null || blurBgRadius == null || blurViewMode == null) return;
         try {
             int radius = Math.round(20 * context.getResources().getDisplayMetrics().density);
-            View.class.getMethod("setMiBackgroundBlurMode", int.class).invoke(view, 1);
-            View.class.getMethod("setMiBackgroundBlurRadius", int.class).invoke(view, radius);
-            View.class.getMethod("setMiViewBlurMode", int.class).invoke(view, 1);
+            blurBgMode.invoke(view, 1);
+            blurBgRadius.invoke(view, radius);
+            blurViewMode.invoke(view, 1);
         } catch (Throwable ignored) {
             // No HyperOS blur on this ROM: the translucent circle alone.
         }
@@ -334,8 +442,9 @@ final class ReplyHooks {
 
     // --- Sent reply ----------------------------------------------------------------------------
 
-    /** RemoteInputCoordinator, captured when the notification pipeline attaches it. */
-    private volatile Object coordinator;
+    /** RemoteInputCoordinator, weakly held when the notification pipeline attaches it. */
+    private volatile WeakReference<Object> coordinatorRef;
+    private volatile Method cachedRebuild, cachedUpdate;
 
     /**
      * After a reply System UI spins until the app updates its notification. Since Android 15 the
@@ -351,7 +460,8 @@ final class ReplyHooks {
         if (attach == null) throw new NoSuchMethodException("RemoteInputCoordinator.attach");
         hook(attach).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
-            coordinator = chain.getThisObject();
+            Object self = chain.getThisObject();
+            if (self != null) coordinatorRef = new WeakReference<>(self);
             return result;
         });
         Field rebuilderField = coordinatorClass.getDeclaredField("mRebuilder");
@@ -377,26 +487,46 @@ final class ReplyHooks {
         Handler main = new Handler(Looper.getMainLooper());
         hook(sendTask.getDeclaredMethod("run")).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
-            Object impl = outer.get(chain.getThisObject());
+            Object task = chain.getThisObject();
+            Object impl = task == null ? null : outer.get(task);
             Object entry = impl == null ? null : entryField.get(impl);
             Object inputController = impl == null ? null : inputControllerField.get(impl);
             if (entry == null || inputController == null) return result;
             String key = (String) keyField.get(entry);
-            CharSequence text = (CharSequence) textField.get(entry);
-            if (key == null || text == null || text.length() == 0) return result;
+            CharSequence rawText = (CharSequence) textField.get(entry);
+            if (key == null || rawText == null || rawText.length() == 0) return result;
+            String text = rawText.toString();
+            Map<?, ?> spinningAtSend = (Map<?, ?>) spinningField.get(inputController);
+            Object token = spinningAtSend == null ? null : spinningAtSend.get(key);
+            if (token == null) return result;
+            // Capture attachment metadata immediately before entry fields are cleared.
+            Object mime = mimeField.get(entry);
+            Object uri = uriField.get(entry);
             main.postDelayed(() -> {
                 try {
                     Map<?, ?> spinning = (Map<?, ?>) spinningField.get(inputController);
-                    Object owner = coordinator;
-                    // The app answered (WhatsApp reposts with the reply): nothing to do.
-                    if (owner == null || spinning == null || !spinning.containsKey(key)) return;
+                    WeakReference<Object> ref = coordinatorRef;
+                    Object owner = ref == null ? null : ref.get();
+                    // The app answered (WhatsApp reposts with the reply) or a newer reply replaced it: nothing to do.
+                    if (owner == null || spinning == null || spinning.get(key) != token) return;
                     Object rebuilder = rebuilderField.get(owner);
                     Object updater = updaterField.get(owner);
-                    Method rebuild = method(rebuilder.getClass(), "rebuildWithRemoteInputInserted");
-                    Method update = method(updater.getClass(), "onInternalNotificationUpdate");
-                    Object sbn = rebuild.invoke(rebuilder, entry, text, false, mimeField.get(entry), uriField.get(entry));
-                    update.invoke(updater, sbn, "XNotify: reply sent, app did not update");
-                    info("Reply shown in the notification (app did not update it)");
+                    if (rebuilder == null || updater == null) return;
+                    Method rebuild = cachedRebuild;
+                    if (rebuild == null || !rebuild.getDeclaringClass().isInstance(rebuilder)) {
+                        rebuild = method(rebuilder.getClass(), "rebuildWithRemoteInputInserted", 5);
+                        cachedRebuild = rebuild;
+                    }
+                    Method update = cachedUpdate;
+                    if (update == null || !update.getDeclaringClass().isInstance(updater)) {
+                        update = method(updater.getClass(), "onInternalNotificationUpdate", 2);
+                        cachedUpdate = update;
+                    }
+                    Object sbn = rebuild.invoke(rebuilder, entry, text, false, mime, uri);
+                    if (sbn != null) {
+                        update.invoke(updater, sbn, "XNotify: reply sent, app did not update");
+                        info("Reply shown in the notification (app did not update it)");
+                    }
                 } catch (Throwable t) {
                     error("Showing the sent reply failed", t);
                 }
@@ -418,14 +548,21 @@ final class ReplyHooks {
         throw new NoSuchFieldException(owner.getName() + "." + name);
     }
 
-    private static Method method(Class<?> owner, String name) throws NoSuchMethodException {
+    private static Method method(Class<?> owner, String name, int paramCount) throws NoSuchMethodException {
+        Method fallback = null;
         for (Class<?> c = owner; c != null; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) {
-                if (m.getName().equals(name)) {
+                if (!m.getName().equals(name)) continue;
+                if (m.getParameterCount() == paramCount) {
                     m.setAccessible(true);
                     return m;
                 }
+                if (fallback == null) fallback = m;
             }
+        }
+        if (fallback != null) {
+            fallback.setAccessible(true);
+            return fallback;
         }
         throw new NoSuchMethodException(owner.getName() + "." + name);
     }
@@ -446,7 +583,9 @@ final class ReplyHooks {
         Method update = button.getDeclaredMethod("updateColors");
         hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object self = chain.getThisObject();
-            for (int i = 0; i < pairs.length; i += 2) pairs[i].setInt(self, pairs[i + 1].getInt(self));
+            if (self != null) {
+                for (int i = 0; i < pairs.length; i += 2) pairs[i].setInt(self, pairs[i + 1].getInt(self));
+            }
             return chain.proceed();
         });
         info("Message count pill: default colours");
@@ -469,7 +608,8 @@ final class ReplyHooks {
         Method updated = template.getDeclaredMethod("onContentUpdated", Class.forName(ROW, false, loader));
         hook(updated).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
-            Object holder = injector.get(chain.getThisObject());
+            Object self = chain.getThisObject();
+            Object holder = self == null ? null : injector.get(self);
             View bubble = holder == null ? null : (View) button.get(holder);
             if (bubble != null) bubble.setVisibility(View.GONE);
             return result;
@@ -478,10 +618,10 @@ final class ReplyHooks {
     }
 
     private int[] layouts(LayoutInflater inflater) {
+        Context context = inflater == null ? null : inflater.getContext();
+        if (context == null || !SYSTEMUI.equals(context.getPackageName())) return null;
         int[] ids = layouts;
         if (ids != null) return ids[0] == 0 ? null : ids;
-        Context context = inflater.getContext();
-        if (!SYSTEMUI.equals(context.getPackageName())) return null;
         Resources res = context.getResources();
         int aosp = res.getIdentifier("remote_input", "layout", SYSTEMUI);
         int miui = res.getIdentifier("miui_remote_input", "layout", SYSTEMUI);
@@ -500,33 +640,47 @@ final class ReplyHooks {
         viewField.setAccessible(true);
         Method isNative = Class.forName(WRAPPER_INJECTOR, false, loader).getDeclaredMethod("isNativeNotificationViewWrapper", wrapper);
         isNative.setAccessible(true);
-        int actionsId = Resources.getSystem().getIdentifier("actions", "id", "android");
-        int containerId = Resources.getSystem().getIdentifier("actions_container", "id", "android");
+        Resources systemRes = Resources.getSystem();
+        int actionsId = systemRes.getIdentifier("actions", "id", "android");
+        int containerId = systemRes.getIdentifier("actions_container", "id", "android");
         if (actionsId == 0) throw new NoSuchFieldException("android:id/actions");
+        int[] stripIds = {
+                systemRes.getIdentifier("notification_headerless_view_row", "id", "android"),
+                systemRes.getIdentifier("conversation_image_message_container", "id", "android"),
+                systemRes.getIdentifier("right_icon", "id", "android")
+        };
+        Method isHeadsUp = findNoArgBoolMethod(row, "isHeadsUp");
+        Method isPinned = findNoArgBoolMethod(row, "isPinned");
 
         Method updated = wrapper.getDeclaredMethod("onContentUpdated", row);
         hook(updated).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
             Object self = chain.getThisObject();
-            if (!Boolean.TRUE.equals(isNative.invoke(null, self))) return result;
+            if (self == null || !Boolean.TRUE.equals(isNative.invoke(null, self))) return result;
             View content = (View) viewField.get(self);
             View rowView = (View) chain.getArg(0);
             if (content == null || rowView == null) return result;
-            // Subclasses finish their own setup after this call; style once they are done.
-            content.post(() -> {
+            // Coalesce rapid updates before the next frame.
+            Object prev = content.getTag(TAG_STYLE_TASK);
+            if (prev instanceof Runnable prevTask) content.removeCallbacks(prevTask);
+            Runnable task = () -> {
+                content.setTag(TAG_STYLE_TASK, null);
                 try {
                     View list = content.findViewById(actionsId);
-                    if (list instanceof ViewGroup) styleButtons((ViewGroup) list, rowView.getContext());
-                    trimCollapsedStrip(content);
+                    if (list instanceof ViewGroup group) styleButtons(group, rowView.getContext());
+                    trimCollapsedStrip(content, stripIds);
                     // Action buttons only need the gap in pop-ups (the handle). The reply box gets
                     // its own gap when it is inflated (see padReplyBox): it is created after this.
-                    boolean buttons = list instanceof ViewGroup && hasVisibleButtons((ViewGroup) list);
+                    boolean buttons = list instanceof ViewGroup group && hasVisibleButtons(group);
                     View container = containerId != 0 ? content.findViewById(containerId) : null;
-                    if (container != null) keepClearOfHandle(container, buttons && isPopUp(rowView));
+                    if (container != null) keepClearOfHandle(container, buttons && isPopUp(rowView, isHeadsUp, isPinned));
                 } catch (Throwable t) {
                     error("Styling action buttons failed", t);
                 }
-            });
+            };
+            content.setTag(TAG_STYLE_TASK, task);
+            // Subclasses finish their own setup after this call; style once they are done.
+            content.post(task);
             return result;
         });
 
@@ -547,8 +701,7 @@ final class ReplyHooks {
                         Object w = rowView == null ? null : wrapperOf.invoke(rowView);
                         if (w != null && Boolean.TRUE.equals(isNative.invoke(null, w))) {
                             list.setTag(TAG_BUTTONS, signature);
-                            styleButtons(list, rowView.getContext(),
-                                    View.MeasureSpec.getSize((int) chain.getArg(0)));
+                            styleButtons(list, rowView.getContext(), View.MeasureSpec.getSize((int) chain.getArg(0)));
                         }
                     }
                 } catch (Throwable t) {
@@ -570,8 +723,7 @@ final class ReplyHooks {
             Method measure = contentView.getDeclaredMethod("onMeasure", int.class, int.class);
             hook(measure).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                 try {
-                    Object child = contracted.get(chain.getThisObject());
-                    if (child instanceof View) applyStripTrim((View) child);
+                    if (contracted.get(chain.getThisObject()) instanceof View child) applyStripTrim(child, stripIds);
                 } catch (Throwable t) {
                     error("Collapsed strip check on measure failed", t);
                 }
@@ -584,22 +736,22 @@ final class ReplyHooks {
     }
 
     /** View tag key: the set of buttons XNotify last styled in a row (an id from the framework's range). */
-    private static final int TAG_BUTTONS = 0x7f0f_5ee5;
+    private static final int TAG_BUTTONS = 0x7f0f_5ee8;
 
     /** The visible buttons' identities and labels, or null when the row shows none. */
     private static String buttonSignature(ViewGroup list) {
         StringBuilder s = new StringBuilder();
         for (int i = 0; i < list.getChildCount(); i++) {
             View child = list.getChildAt(i);
-            if (!(child instanceof Button) || child.getVisibility() == View.GONE) continue;
-            s.append(System.identityHashCode(child)).append(':').append(((Button) child).getText()).append('|');
+            if (!(child instanceof Button button) || child.getVisibility() == View.GONE) continue;
+            s.append(System.identityHashCode(child)).append(':').append(button.getText()).append('|');
         }
         return s.length() == 0 ? null : s.toString();
     }
 
     private static View ancestor(View view, Class<?> type) {
-        for (Object p = view.getParent(); p instanceof View; p = ((View) p).getParent()) {
-            if (type.isInstance(p)) return (View) p;
+        for (Object p = view.getParent(); p instanceof View v; p = v.getParent()) {
+            if (type.isInstance(p)) return v;
         }
         return null;
     }
@@ -609,44 +761,36 @@ final class ReplyHooks {
      * HyperOS too). Text-only cards are fine with it, but a card with a thumbnail is as tall as the
      * thumbnail already and ends up visibly bottom-heavy, so the strip goes away for those only.
      */
-    private static void trimCollapsedStrip(View content) {
-        applyStripTrim(content);
+    private static void trimCollapsedStrip(View content, int[] stripIds) {
+        applyStripTrim(content, stripIds);
         // Rows inside an expanded group are laid out later than the update that styled them, and
         // the strip can come back, so look again whenever the row is laid out.
-        View top = findStripRow(content);
+        View top = findStripRow(content, stripIds[0]);
         if (top != null && top.getTag(TAG_STRIP_WATCH) == null) {
             top.setTag(TAG_STRIP_WATCH, Boolean.TRUE);
-            top.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> applyStripTrim(content));
+            top.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> applyStripTrim(content, stripIds));
         }
     }
 
-    private static View findStripRow(View content) {
-        int rowId = Resources.getSystem().getIdentifier("notification_headerless_view_row", "id", "android");
+    private static View findStripRow(View content, int rowId) {
         if (rowId == 0) return null;
         View headerless = content.findViewById(rowId);
-        return headerless != null && headerless.getParent() instanceof View ? (View) headerless.getParent() : null;
+        return headerless != null && headerless.getParent() instanceof View parent ? parent : null;
     }
 
-    private static final int TAG_STRIP_WATCH = 0x7f0f_5ee4;
-
-    private static void applyStripTrim(View content) {
-        Resources system = Resources.getSystem();
-        int rowId = system.getIdentifier("notification_headerless_view_row", "id", "android");
-        if (rowId == 0) return;
-        View headerless = content.findViewById(rowId);
-        if (headerless == null || !(headerless.getParent() instanceof View)) return;
-        View top = (View) headerless.getParent();
-        if (!(top.getParent() instanceof ViewGroup)) return;
-        boolean thumbnail = isShown(content, system.getIdentifier("conversation_image_message_container", "id", "android"))
-                || isShown(content, system.getIdentifier("right_icon", "id", "android"));
-        ViewGroup column = (ViewGroup) top.getParent();
+    private static void applyStripTrim(View content, int[] stripIds) {
+        View top = findStripRow(content, stripIds[0]);
+        if (top == null || !(top.getParent() instanceof ViewGroup column)) return;
+        boolean thumbnail = isShown(content, stripIds[1]) || isShown(content, stripIds[2]);
         for (int i = 0; i < column.getChildCount(); i++) {
             View child = column.getChildAt(i);
-            if (child == top) continue;
+            if (child == top || !(child instanceof ViewGroup g)) continue;
             boolean empty = true;
-            if (child instanceof ViewGroup) {
-                ViewGroup g = (ViewGroup) child;
-                for (int k = 0; k < g.getChildCount(); k++) if (g.getChildAt(k).getVisibility() == View.VISIBLE) empty = false;
+            for (int k = 0; k < g.getChildCount(); k++) {
+                if (g.getChildAt(k).getVisibility() == View.VISIBLE) {
+                    empty = false;
+                    break;
+                }
             }
             if (!empty) continue;
             if (thumbnail && child.getVisibility() == View.VISIBLE) {
@@ -666,9 +810,6 @@ final class ReplyHooks {
         return v != null && v.getVisibility() == View.VISIBLE;
     }
 
-    /** View tag key marking a strip XNotify hid (an id from the framework's range). */
-    private static final int TAG_STRIP = 0x7f0f_5ee3;
-
     /**
      * Pop-ups draw Xiaomi's floating-window handle just under the content. Xiaomi's own templates
      * leave room for it; under Android's the handle touches the buttons and cuts through the
@@ -676,12 +817,14 @@ final class ReplyHooks {
      * re-apply, so add the gap to whatever it set.
      */
     private static void keepClearOfHandle(View container, boolean popUp) {
-        if (container == null || !(container.getLayoutParams() instanceof ViewGroup.MarginLayoutParams)) return;
-        ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) container.getLayoutParams();
+        if (container == null || !(container.getLayoutParams() instanceof ViewGroup.MarginLayoutParams lp)) return;
         int gap = Math.round(10 * container.getResources().getDisplayMetrics().density);
         Object applied = container.getTag(TAG_GAP);
-        boolean has = applied instanceof Integer && lp.bottomMargin == (Integer) applied;
-        if (popUp == has) return;
+        boolean has = applied instanceof Integer prev && lp.bottomMargin == prev;
+        if (popUp == has) {
+            if (!popUp && applied != null) container.setTag(TAG_GAP, null);
+            return;
+        }
         if (popUp) {
             lp.bottomMargin += gap;
             container.setTag(TAG_GAP, lp.bottomMargin);
@@ -707,8 +850,6 @@ final class ReplyHooks {
         box.setPadding(box.getPaddingLeft(), box.getPaddingTop(), box.getPaddingRight(), box.getPaddingBottom() + gap);
     }
 
-    private static final int TAG_REPLY_GAP = 0x7f0f_5ee2;
-
     private static boolean hasVisibleButtons(ViewGroup list) {
         if (list.getVisibility() == View.GONE) return false;
         for (int i = 0; i < list.getChildCount(); i++) {
@@ -718,11 +859,31 @@ final class ReplyHooks {
         return false;
     }
 
-    /** True while the row is shown as a heads-up pop-up (the only place the handle is drawn). */
-    private static boolean isPopUp(View row) {
-        for (String name : new String[] {"isHeadsUp", "isPinned"}) {
+    private static Method findNoArgBoolMethod(Class<?> owner, String name) {
+        try {
+            Method m = owner.getMethod(name);
+            if (m.getParameterCount() == 0 && (m.getReturnType() == boolean.class || m.getReturnType() == Boolean.class)) {
+                m.setAccessible(true);
+                return m;
+            }
+        } catch (Throwable ignored) { }
+        for (Class<?> c = owner; c != null; c = c.getSuperclass()) {
             try {
-                Method m = row.getClass().getMethod(name);
+                Method m = c.getDeclaredMethod(name);
+                if (m.getReturnType() == boolean.class || m.getReturnType() == Boolean.class) {
+                    m.setAccessible(true);
+                    return m;
+                }
+            } catch (NoSuchMethodException ignored) { }
+        }
+        return null;
+    }
+
+    /** True while the row is shown as a heads-up pop-up (the only place the handle is drawn). */
+    private static boolean isPopUp(View row, Method isHeadsUp, Method isPinned) {
+        for (Method m : new Method[] {isHeadsUp, isPinned}) {
+            if (m == null) continue;
+            try {
                 if (Boolean.TRUE.equals(m.invoke(row))) return true;
             } catch (Throwable ignored) {
                 // Not on this System UI build; try the next, else treat as not a pop-up.
@@ -731,8 +892,18 @@ final class ReplyHooks {
         return false;
     }
 
-    /** View tag key for the bottom margin XNotify last set (an id from the framework's range). */
-    private static final int TAG_GAP = 0x7f0f_5ee1;
+    private static int[] resolveActionResIds(Resources res) {
+        int[] ids = actionResIds;
+        if (ids != null) return ids;
+        ids = new int[] {
+                res.getIdentifier("notification_action_bg_color", "color", SYSTEMUI),
+                res.getIdentifier("notification_action_text_color", "color", SYSTEMUI),
+                res.getIdentifier("notification_action_text_size", "dimen", SYSTEMUI),
+                res.getIdentifier("notification_action_padding", "dimen", SYSTEMUI)
+        };
+        actionResIds = ids;
+        return ids;
+    }
 
     /** Xiaomi's notification_action look: grey 20dp rounded chip, its text colour and size. */
     private static void styleButtons(ViewGroup list, Context systemUi) {
@@ -741,27 +912,31 @@ final class ReplyHooks {
 
     /** @param measuredWidth the row's width when it has not been laid out yet (0 if unknown). */
     private static void styleButtons(ViewGroup list, Context systemUi, int measuredWidth) {
+        if (systemUi == null) return;
         Resources res = systemUi.getResources();
-        int bg = res.getIdentifier("notification_action_bg_color", "color", SYSTEMUI);
-        int text = res.getIdentifier("notification_action_text_color", "color", SYSTEMUI);
-        int size = res.getIdentifier("notification_action_text_size", "dimen", SYSTEMUI);
-        int pad = res.getIdentifier("notification_action_padding", "dimen", SYSTEMUI);
+        int[] ids = resolveActionResIds(res);
+        int bg = ids[0], text = ids[1], size = ids[2], pad = ids[3];
         if (bg == 0 || text == 0) return;
+
+        List<Button> buttons = new ArrayList<>();
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View child = list.getChildAt(i);
+            if (child instanceof Button button && child.getVisibility() != View.GONE) {
+                buttons.add(button);
+            }
+        }
+        if (buttons.isEmpty()) return;
+
         float dp = res.getDisplayMetrics().density;
         // Same as the reply box: follow the notification's own text colour, not the theme.
         View title = findTitle(list);
-        boolean light = title instanceof TextView
-                ? lightInk(((TextView) title).getCurrentTextColor())
+        boolean light = title instanceof TextView tv
+                ? lightInk(tv.getCurrentTextColor())
                 : lightInk(systemUi.getColor(text));
         int chipColor = surface(systemUi, light, 0x26FFFFFF, 0x33000000, 0x17000000);
         int textColor = light ? 0xE6FFFFFF : 0xCC000000;
-        java.util.List<Button> buttons = new java.util.ArrayList<>();
-        for (int i = 0; i < list.getChildCount(); i++) {
-            if (list.getChildAt(i) instanceof Button && list.getChildAt(i).getVisibility() != View.GONE) {
-                buttons.add((Button) list.getChildAt(i));
-            }
-        }
-        float textWidth = 0;
+        float textSizePx = size != 0 ? res.getDimension(size) : 0f;
+        float textWidth = 0f;
         for (Button button : buttons) {
             GradientDrawable chip = new GradientDrawable();
             chip.setCornerRadius(20 * dp);
@@ -769,13 +944,16 @@ final class ReplyHooks {
             button.setBackground(chip);
             button.setBackgroundTintList(null);
             button.setTextColor(textColor);
-            if (size != 0) button.setTextSize(TypedValue.COMPLEX_UNIT_PX, res.getDimension(size));
+            if (size != 0) button.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx);
             button.setMinHeight(0);
             button.setMinimumHeight(0);
             button.setMinWidth(0);
             button.setMinimumWidth(0);
             button.setAllCaps(false);
-            textWidth += button.getPaint().measureText(String.valueOf(button.getText()));
+            CharSequence label = button.getText();
+            if (label != null && label.length() > 0) {
+                textWidth += button.getPaint().measureText(label, 0, label.length());
+            }
         }
 
         // Xiaomi's chips are wider than Android's. When the row no longer fits beside the text
@@ -796,26 +974,23 @@ final class ReplyHooks {
         int vertical = pad != 0 ? res.getDimensionPixelSize(pad) : Math.round(7 * dp);
         // Full-width rows (Maps' "Exit navigation", progress and call styles) have no start indent;
         // Android leaves a gap only at the end, so give the first button the same gap at the start.
-        int edge = fullWidth(list, buttons) ? Math.round(12 * dp) : 0;
+        int inset = Math.round(12 * dp);
+        int edge = fullWidth(list, buttons) ? inset : 0;
         for (int i = 0; i < buttons.size(); i++) {
             Button button = buttons.get(i);
             button.setPadding(horizontal, vertical, horizontal, vertical);
             ViewGroup.LayoutParams lp = button.getLayoutParams();
-            if (lp instanceof LinearLayout.LayoutParams) {
-                LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) lp;
+            if (lp instanceof LinearLayout.LayoutParams params) {
                 params.setMarginStart(i == 0 ? edge : gap);
                 params.setMarginEnd(0);
                 button.setLayoutParams(params);
             }
         }
         // Some rows only stretch their button while laying it out; look again once they have.
-        if (edge == 0 && !buttons.isEmpty()) {
+        if (edge == 0) {
             Button first = buttons.get(0);
-            int inset = Math.round(12 * dp);
             list.post(() -> {
-                ViewGroup.LayoutParams lp = first.getLayoutParams();
-                if (!(lp instanceof LinearLayout.LayoutParams) || first.getParent() != list) return;
-                LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) lp;
+                if (first.getParent() != list || !(first.getLayoutParams() instanceof LinearLayout.LayoutParams params)) return;
                 if (params.getMarginStart() != 0 || !fullWidth(list, java.util.Collections.singletonList(first))) return;
                 params.setMarginStart(inset);
                 first.setLayoutParams(params);
@@ -823,8 +998,8 @@ final class ReplyHooks {
         }
     }
 
-    /** Emphasized rows, or rows whose buttons stretch to share the width. */
-    private static boolean fullWidth(ViewGroup list, java.util.List<Button> buttons) {
+    /** Emphasized rows, or rows whose buttons fill the width (weight, MATCH_PARENT or measured). */
+    private static boolean fullWidth(ViewGroup list, List<Button> buttons) {
         try {
             if (field(list.getClass(), "mEmphasizedMode").getBoolean(list)) return true;
         } catch (Throwable ignored) {
@@ -834,9 +1009,7 @@ final class ReplyHooks {
         for (Button button : buttons) {
             ViewGroup.LayoutParams lp = button.getLayoutParams();
             if (lp == null) continue;
-            // Stretched by weight, set to fill the row (Maps' single "Exit navigation"), or, once
-            // laid out, as wide as the row.
-            if (lp instanceof LinearLayout.LayoutParams && ((LinearLayout.LayoutParams) lp).weight > 0) return true;
+            if (lp instanceof LinearLayout.LayoutParams params && params.weight > 0) return true;
             if (lp.width == ViewGroup.LayoutParams.MATCH_PARENT) return true;
             if (inner > 0 && button.getWidth() >= inner - 2) return true;
         }
@@ -845,8 +1018,9 @@ final class ReplyHooks {
 
     /** The start indent NotificationActionListLayout drops when the row does not fit. */
     private static int collapsibleIndent(View list) {
+        Field f = COLLAPSIBLE_INDENT_FIELD.get(list.getClass());
+        if (f == MISSING_FIELD) return 0;
         try {
-            Field f = field(list.getClass(), "mCollapsibleIndentDimen");
             int dimen = f.getInt(list);
             return dimen == 0 ? 0 : list.getResources().getDimensionPixelOffset(dimen);
         } catch (Throwable t) {

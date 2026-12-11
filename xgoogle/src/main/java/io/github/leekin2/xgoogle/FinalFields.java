@@ -10,12 +10,12 @@ import java.lang.reflect.Modifier;
  * finals, so those are written through Unsafe at the field's ART offset. Approach from
  * Howard20181/HyperPasskey (GPL-3.0), rewritten for XGoogle.
  */
-final class FinalFields {
+public final class FinalFields {
     private static Object unsafe;
     private static Method getInt, putInt, putBoolean, putObject, objectFieldOffset;
-    private static long offsetOfOffset = -1;
+    private static volatile long offsetOfOffset = -1;
 
-    static void set(Field field, Object target, Object value) throws ReflectiveOperationException {
+    public static void set(Field field, Object target, Object value) throws ReflectiveOperationException {
         field.setAccessible(true);
         try {
             field.set(target, value);
@@ -27,10 +27,12 @@ final class FinalFields {
         // unsafe() fills the Method fields; call it before reading them.
         Object u = unsafe();
         long at = offsetOfOffset();
-        long offset = ((Number) getInt.invoke(u, field, at)).longValue();
-        if (field.getType() == boolean.class) putBoolean.invoke(u, field.getDeclaringClass(), offset, value);
-        else if (field.getType() == int.class) putInt.invoke(u, field.getDeclaringClass(), offset, value);
-        else putObject.invoke(u, field.getDeclaringClass(), offset, value);
+        long offset = Integer.toUnsignedLong(((Number) getInt.invoke(u, field, at)).intValue());
+        Class<?> type = field.getType();
+        if (type == boolean.class) putBoolean.invoke(u, field.getDeclaringClass(), offset, value);
+        else if (type == int.class) putInt.invoke(u, field.getDeclaringClass(), offset, value);
+        else if (!type.isPrimitive()) putObject.invoke(u, field.getDeclaringClass(), offset, value);
+        else throw new UnsupportedOperationException("Unsupported primitive static final type: " + type.getName());
     }
 
     private static synchronized Object unsafe() throws ReflectiveOperationException {
@@ -57,16 +59,50 @@ final class FinalFields {
         } catch (ReflectiveOperationException | RuntimeException hidden) {
             // Hidden from reflection: find the int that holds a known field's offset and check it moves.
         }
-        Field probe = Point.class.getDeclaredField("x");
-        int real = ((Number) objectFieldOffset.invoke(u, probe)).intValue();
-        for (long at = 8; at < 256; at += 4) {
-            if ((int) getInt.invoke(u, probe, at) != real) continue;
-            putInt.invoke(u, probe, at, ~real);
-            int seen = ((Number) objectFieldOffset.invoke(u, probe)).intValue();
-            putInt.invoke(u, probe, at, real);
-            if (seen == ~real) return offsetOfOffset = at;
+        Field probeX = Point.class.getDeclaredField("x");
+        Field probeY = Point.class.getDeclaredField("y");
+        int realX = ((Number) objectFieldOffset.invoke(u, probeX)).intValue();
+        int realY = ((Number) objectFieldOffset.invoke(u, probeY)).intValue();
+        long limit = fieldObjectSize(u);
+        for (long at = 8; at + 4 <= limit; at += 4) {
+            if (((Number) getInt.invoke(u, probeX, at)).intValue() != realX
+                    || ((Number) getInt.invoke(u, probeY, at)).intValue() != realY) continue;
+            int seen;
+            putInt.invoke(u, probeX, at, ~realX);
+            try {
+                seen = ((Number) objectFieldOffset.invoke(u, probeX)).intValue();
+            } finally {
+                putInt.invoke(u, probeX, at, realX);
+            }
+            if (seen == ~realX) return offsetOfOffset = at;
         }
         throw new NoSuchFieldException("Field.offset");
+    }
+
+    /** Bounds the fallback scan within a java.lang.reflect.Field object instead of reading past it. */
+    private static long fieldObjectSize(Object u) {
+        try {
+            Field objectSize = Class.class.getDeclaredField("objectSize");
+            objectSize.setAccessible(true);
+            int size = objectSize.getInt(Field.class);
+            if (size >= 16 && size <= 128) return size;
+        } catch (ReflectiveOperationException | RuntimeException ignored) { }
+        long maxEnd = 8;
+        for (Class<?> c = Field.class; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                try {
+                    long off = ((Number) objectFieldOffset.invoke(u, f)).longValue();
+                    Class<?> t = f.getType();
+                    long len = (t == long.class || t == double.class) ? 8
+                            : (t == boolean.class || t == byte.class) ? 1
+                            : (t == short.class || t == char.class) ? 2 : 4;
+                    if (off + len > maxEnd) maxEnd = off + len;
+                } catch (ReflectiveOperationException | RuntimeException ignored) { }
+            }
+        }
+        long aligned = (maxEnd + 3L) & ~3L;
+        return Math.min(48L, Math.max(aligned + 8L, 36L));
     }
 
     private FinalFields() { }

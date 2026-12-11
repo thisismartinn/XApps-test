@@ -13,6 +13,13 @@ final class LensHooks {
     private static final String LIVE = "com.google.android.apps.search.lens.live.activity.LiveActivity";
     /** Set by XGoogle's lock screen shortcut: Lens may show over the lock screen. */
     static final String KEYGUARD_EXTRA = "io.github.leekin2.xgoogle.KEYGUARD";
+    private static final int PER_USER_RANGE = 100_000;
+    private static final java.util.Set<String> TRUSTED_CALLER_PACKAGES = java.util.Set.of(
+            "com.android.camera"
+    );
+    private static boolean deeplinkDone, galleryBlockDone;
+    private static volatile java.lang.reflect.Field activityReferrerField;
+    private static volatile boolean referrerFieldLookedUp;
 
     /**
      * googleapp://lens is how the lock screen shortcut, the control center tile and other apps
@@ -20,6 +27,10 @@ final class LensHooks {
      * Lens's own screen from inside the Google app instead.
      */
     static void installDeeplink(HookInstaller hooks) {
+        synchronized (LensHooks.class) {
+            if (deeplinkDone) return;
+            deeplinkDone = true;
+        }
         try {
             // The deep link screen lives in a split loaded later; catch it as Android creates it.
             Method create = android.app.Instrumentation.class.getDeclaredMethod("callActivityOnCreate",
@@ -27,11 +38,16 @@ final class LensHooks {
             hooks.untracked(create, chain -> {
                 android.app.Activity activity = (android.app.Activity) chain.getArg(0);
                 if (activity == null || !FeatureConfig.enabled(FeaturePolicy.LENS)) return chain.proceed();
+                android.content.ComponentName name = activity.getComponentName();
+                String component = name == null ? null : name.getClassName();
                 android.content.Intent opened = activity.getIntent();
-                boolean fromLockScreen = opened != null && opened.getBooleanExtra(KEYGUARD_EXTRA, false);
-                if (fromLockScreen && LENS.equals(activity.getComponentName().getClassName())) {
+                boolean wantsLockScreen = opened != null && opened.getBooleanExtra(KEYGUARD_EXTRA, false);
+                boolean allowLockScreen = FeatureConfig.enabled(FeaturePolicy.QUICK_ENTRIES)
+                        || FeatureConfig.enabled(FeaturePolicy.CAMERA_LENS);
+                boolean fromLockScreen = wantsLockScreen && allowLockScreen && isTrustedKeyguardCaller(activity);
+                if (fromLockScreen && LENS.equals(component)) {
                     // Before Lens starts loading, so its recent photo is never read.
-                    lockedLens = new java.lang.ref.WeakReference<>(activity);
+                    trackLockedActivity(activity);
                     activity.setShowWhenLocked(true);
                     closeOnScreenOff(activity);
                     Object created = chain.proceed();
@@ -40,11 +56,11 @@ final class LensHooks {
                 }
                 // Talk opens its own screen; from Lens over the lock screen it must show there too,
                 // or it runs (with the microphone) hidden behind the lock screen.
-                if (LIVE.equals(activity.getComponentName().getClassName()) && lockedLens.get() != null) {
+                if (LIVE.equals(component) && hasActiveLockedActivity()) {
                     android.app.KeyguardManager keyguard = activity.getSystemService(android.app.KeyguardManager.class);
                     if (keyguard != null && keyguard.isDeviceLocked()) {
-                        // Photos stay locked while Talk is open.
-                        lockedLens = new java.lang.ref.WeakReference<>(activity);
+                        // Photos stay locked while Talk is open, without overwriting LensActivity.
+                        trackLockedActivity(activity);
                         activity.setShowWhenLocked(true);
                         closeOnScreenOff(activity);
                     }
@@ -52,7 +68,6 @@ final class LensHooks {
                 }
                 Object result = chain.proceed();
                 // LensDeeplink is an activity-alias: match the component, not the class.
-                String component = activity.getComponentName().getClassName();
                 if (!DEEPLINK.equals(component) && !EXPORTED.equals(component)) return result;
                 android.net.Uri data = activity.getIntent() == null ? null : activity.getIntent().getData();
                 if (data == null || !"lens".equals(data.getHost())
@@ -73,18 +88,133 @@ final class LensHooks {
             });
             hooks.info("LENS deep link opens the Lens screen");
         } catch (Throwable error) {
+            synchronized (LensHooks.class) { deeplinkDone = false; }
             hooks.error("LENS deep link hook unavailable", error);
         }
     }
 
-    private static volatile java.lang.ref.WeakReference<android.app.Activity> lockedLens = new java.lang.ref.WeakReference<>(null);
+    /** Only XApps, Google itself, SYSTEM_UID (1000), or explicit trusted callers may request Lens over the lock screen. */
+    private static boolean isTrustedKeyguardCaller(android.app.Activity activity) {
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            int callerUid = activity.getLaunchedFromUid();
+            String callerPkg = activity.getLaunchedFromPackage();
+            if (callerUid == android.os.Process.myUid()) return true;
+            if (callerUid >= 0) {
+                if ((callerUid % PER_USER_RANGE) == android.os.Process.SYSTEM_UID) return true;
+                return isTrustedKeyguardPackage(activity, callerPkg);
+            }
+        }
+        // Fallback to ATMS-populated Activity.mReferrer (never Intent.EXTRA_REFERRER) if a
+        // system caller did not opt into shareIdentityEnabled.
+        String referrerPkg = readSystemReferrer(activity);
+        return isTrustedKeyguardPackage(activity, referrerPkg);
+    }
 
-    /** True while Lens is open over the lock screen and the phone is still locked. */
+    private static boolean isTrustedKeyguardPackage(android.app.Activity activity, String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        if (BuildConfig.APPLICATION_ID.equals(pkg)) return FeatureConfig.enabled(FeaturePolicy.QUICK_ENTRIES);
+        if (activity.getPackageName().equals(pkg)) {
+            return FeatureConfig.enabled(FeaturePolicy.QUICK_ENTRIES)
+                    || FeatureConfig.enabled(FeaturePolicy.CAMERA_LENS);
+        }
+        if (!TRUSTED_CALLER_PACKAGES.contains(pkg)) return false;
+        if ("com.android.camera".equals(pkg) && !FeatureConfig.enabled(FeaturePolicy.CAMERA_LENS)) return false;
+        try {
+            android.content.pm.ApplicationInfo info = activity.getPackageManager().getApplicationInfo(pkg, 0);
+            return (info.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
+        } catch (Throwable missing) {
+            return false;
+        }
+    }
+
+    private static String readSystemReferrer(android.app.Activity activity) {
+        try {
+            java.lang.reflect.Field field = activityReferrerField;
+            if (!referrerFieldLookedUp) {
+                try {
+                    field = android.app.Activity.class.getDeclaredField("mReferrer");
+                    field.setAccessible(true);
+                    activityReferrerField = field;
+                } finally {
+                    referrerFieldLookedUp = true;
+                }
+            }
+            return field == null ? null : (String) field.get(activity);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static final java.util.WeakHashMap<android.app.Activity, Boolean> LOCKED_ACTIVITIES = new java.util.WeakHashMap<>();
+    private static volatile boolean hasLockedActivities;
+
+    private static void trackLockedActivity(android.app.Activity activity) {
+        synchronized (LOCKED_ACTIVITIES) {
+            LOCKED_ACTIVITIES.put(activity, Boolean.TRUE);
+            hasLockedActivities = true;
+        }
+    }
+
+    private static void untrackLockedActivity(android.app.Activity activity) {
+        synchronized (LOCKED_ACTIVITIES) {
+            LOCKED_ACTIVITIES.remove(activity);
+            hasLockedActivities = !LOCKED_ACTIVITIES.isEmpty();
+        }
+    }
+
+    private static boolean hasActiveLockedActivity() {
+        synchronized (LOCKED_ACTIVITIES) {
+            boolean active = false;
+            java.util.Iterator<android.app.Activity> it = LOCKED_ACTIVITIES.keySet().iterator();
+            while (it.hasNext()) {
+                android.app.Activity a = it.next();
+                if (a == null || a.isFinishing() || a.isDestroyed()) {
+                    it.remove();
+                } else {
+                    active = true;
+                }
+            }
+            hasLockedActivities = !LOCKED_ACTIVITIES.isEmpty();
+            return active;
+        }
+    }
+
+    /** True while any tracked Lens/Live screen is open over the lock screen and the phone is still locked. */
     private static boolean galleryBlocked() {
-        android.app.Activity lens = lockedLens.get();
-        if (lens == null || lens.isFinishing() || lens.isDestroyed()) return false;
-        android.app.KeyguardManager keyguard = lens.getSystemService(android.app.KeyguardManager.class);
-        return keyguard != null && keyguard.isDeviceLocked();
+        java.util.List<android.app.Activity> active;
+        synchronized (LOCKED_ACTIVITIES) {
+            if (LOCKED_ACTIVITIES.isEmpty()) {
+                hasLockedActivities = false;
+                return false;
+            }
+            active = new java.util.ArrayList<>(LOCKED_ACTIVITIES.size());
+            java.util.Iterator<android.app.Activity> it = LOCKED_ACTIVITIES.keySet().iterator();
+            while (it.hasNext()) {
+                android.app.Activity a = it.next();
+                if (a == null || a.isFinishing() || a.isDestroyed()) {
+                    it.remove();
+                } else {
+                    active.add(a);
+                }
+            }
+            hasLockedActivities = !LOCKED_ACTIVITIES.isEmpty();
+        }
+        for (android.app.Activity a : active) {
+            if (a.isFinishing() || a.isDestroyed()) continue;
+            android.app.KeyguardManager keyguard = a.getSystemService(android.app.KeyguardManager.class);
+            if (keyguard != null && keyguard.isDeviceLocked()) return true;
+        }
+        return false;
+    }
+
+    private static boolean isBlockedMediaAuthority(android.net.Uri uri) {
+        if (uri == null) return false;
+        String auth = uri.getAuthority();
+        if (auth == null || auth.isEmpty()) return false;
+        int at = auth.lastIndexOf('@');
+        if (at >= 0) auth = auth.substring(at + 1);
+        String lower = auth.toLowerCase(java.util.Locale.ROOT);
+        return "media".equals(lower) || "photopicker".equals(lower) || lower.endsWith(".photopicker");
     }
 
     /**
@@ -92,6 +222,10 @@ final class LensHooks {
      * is locked, the Google app gets no media (no gallery, no recent photo thumbnail).
      */
     static void installGalleryBlock(HookInstaller hooks) {
+        synchronized (LensHooks.class) {
+            if (galleryBlockDone) return;
+            galleryBlockDone = true;
+        }
         try {
             java.util.List<Method> reads = new java.util.ArrayList<>();
             java.util.Collections.addAll(reads, android.content.ContentResolver.class.getDeclaredMethods());
@@ -102,15 +236,19 @@ final class LensHooks {
                         || name.equals("openAssetFileDescriptor") || name.equals("openTypedAssetFileDescriptor") || name.equals("openInputStream");
                 if (!read || Modifier.isAbstract(query.getModifiers()) || query.getParameterCount() == 0
                         || query.getParameterTypes()[0] != android.net.Uri.class) continue;
+                boolean isQuery = name.equals("query");
                 hooks.untracked(query, chain -> {
+                    // Fast path: skip Uri parsing and Keyguard IPC when Lens is not shown over the lock screen.
+                    if (!hasLockedActivities) return chain.proceed();
                     android.net.Uri uri = (android.net.Uri) chain.getArg(0);
-                    if (uri == null || !"media".equals(uri.getAuthority()) || !galleryBlocked()) return chain.proceed();
-                    if (query.getName().equals("query")) return null;
+                    if (!isBlockedMediaAuthority(uri) || !galleryBlocked()) return chain.proceed();
+                    if (isQuery) return null;
                     throw new java.io.FileNotFoundException("Locked: photos stay private");
                 });
             }
             hooks.info("LENS keeps photos private over the lock screen");
         } catch (Throwable error) {
+            synchronized (LensHooks.class) { galleryBlockDone = false; }
             hooks.error("LENS photo privacy hook unavailable", error);
         }
     }
@@ -125,10 +263,18 @@ final class LensHooks {
         // camera buttons.
         int id = activity.getResources().getIdentifier("lens_gallery_surface", "id", activity.getPackageName());
         if (id == 0) return;
-        android.view.View decor = activity.getWindow().getDecorView();
+        android.view.Window window = activity.getWindow();
+        if (window == null) return;
+        android.view.View decor = window.getDecorView();
         boolean[] asked = {false};
-        decor.getViewTreeObserver().addOnPreDrawListener(() -> {
-            android.view.View gallery = decor.findViewById(id);
+        android.view.View[] cached = {null};
+        android.view.ViewTreeObserver.OnPreDrawListener[] holder = new android.view.ViewTreeObserver.OnPreDrawListener[1];
+        holder[0] = () -> {
+            android.view.View gallery = cached[0];
+            if (gallery == null || !gallery.isAttachedToWindow()) {
+                gallery = decor.findViewById(id);
+                cached[0] = gallery;
+            }
             if (gallery == null) return true;
             if (galleryBlocked()) {
                 if (gallery.getVisibility() == android.view.View.VISIBLE) {
@@ -142,23 +288,54 @@ final class LensHooks {
                         });
                     }
                 }
-            } else if (gallery.getVisibility() == android.view.View.INVISIBLE) {
-                gallery.setVisibility(android.view.View.VISIBLE);
+            } else {
+                if (gallery.getVisibility() == android.view.View.INVISIBLE) gallery.setVisibility(android.view.View.VISIBLE);
+                android.view.ViewTreeObserver observer = decor.getViewTreeObserver();
+                if (observer.isAlive()) observer.removeOnPreDrawListener(holder[0]);
             }
             return true;
+        };
+        decor.getViewTreeObserver().addOnPreDrawListener(holder[0]);
+        decor.addOnAttachStateChangeListener(new android.view.View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(android.view.View v) { }
+            @Override public void onViewDetachedFromWindow(android.view.View v) {
+                android.view.ViewTreeObserver observer = v.getViewTreeObserver();
+                if (observer.isAlive()) observer.removeOnPreDrawListener(holder[0]);
+                v.removeOnAttachStateChangeListener(this);
+            }
         });
     }
 
     /** A screen shown over the lock screen must not still be there the next time the phone wakes. */
     static void closeOnScreenOff(android.app.Activity activity) {
+        java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean();
         android.content.BroadcastReceiver off = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context context, android.content.Intent intent) {
-                try { activity.unregisterReceiver(this); } catch (Throwable ignored) { }
+                if (done.compareAndSet(false, true)) {
+                    try { activity.unregisterReceiver(this); } catch (Throwable ignored) { }
+                }
+                untrackLockedActivity(activity);
                 activity.finish();
             }
         };
         activity.registerReceiver(off, new android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_OFF),
                 android.content.Context.RECEIVER_EXPORTED);
+        activity.registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityCreated(android.app.Activity a, android.os.Bundle s) { }
+            @Override public void onActivityStarted(android.app.Activity a) { }
+            @Override public void onActivityResumed(android.app.Activity a) { }
+            @Override public void onActivityPaused(android.app.Activity a) { }
+            @Override public void onActivityStopped(android.app.Activity a) { }
+            @Override public void onActivitySaveInstanceState(android.app.Activity a, android.os.Bundle s) { }
+            @Override public void onActivityDestroyed(android.app.Activity a) {
+                if (a != activity) return;
+                if (done.compareAndSet(false, true)) {
+                    try { activity.unregisterReceiver(off); } catch (Throwable ignored) { }
+                }
+                untrackLockedActivity(activity);
+                try { activity.unregisterActivityLifecycleCallbacks(this); } catch (Throwable ignored) { }
+            }
+        });
     }
 
     static void install(HookInstaller hooks, ClassLoader loader, String apkPath, String dataDir) {

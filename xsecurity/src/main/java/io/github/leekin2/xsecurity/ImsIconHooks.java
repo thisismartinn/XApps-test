@@ -54,17 +54,27 @@ final class ImsIconHooks {
         Method type = policy.getDeclaredMethod("getStatusBarVolteType", int.class);
         type.setAccessible(true);
         Field context = field(policy, "mContext");
+        final Field[] resFields = new Field[2];
         hooks.install(config, chain -> {
             Object result = chain.proceed();
             if (result == null) return null;
+            Context ctx = (Context) context.get(chain.getThisObject());
+            if (ctx == null) return result;
             int slot = (Integer) chain.getArg(0);
             int kind = (Integer) type.invoke(chain.getThisObject(), slot);
-            Context ctx = (Context) context.get(chain.getThisObject());
             int volte = drawable(ctx, volteName(kind));
             int vonr = drawable(ctx, kind == 1 || kind == 2 ? "stat_sys_signal_vonr_no_frame" : "stat_sys_signal_vonr");
             if (volte != 0 && vonr != 0) {
-                field(result.getClass(), "volteResId").setInt(result, volte);
-                field(result.getClass(), "vonrResId").setInt(result, vonr);
+                Field volteField = resFields[0];
+                Field vonrField = resFields[1];
+                if (volteField == null || vonrField == null) {
+                    volteField = field(result.getClass(), "volteResId");
+                    vonrField = field(result.getClass(), "vonrResId");
+                    resFields[0] = volteField;
+                    resFields[1] = vonrField;
+                }
+                volteField.setInt(result, volte);
+                vonrField.setInt(result, vonr);
             }
             return result;
         });
@@ -96,26 +106,52 @@ final class ImsIconHooks {
         Class<?> binder = Class.forName(BINDER, false, loader);
         Class<?> flow = type("kotlinx.coroutines.flow.Flow");
         Class<?> continuation = type("kotlin.coroutines.Continuation");
+        Class<?> suspendLambda = type("kotlin.coroutines.jvm.internal.SuspendLambda");
+        Class<?> fn2 = type("kotlin.jvm.functions.Function2");
+        Class<?> fn3 = type("kotlin.jvm.functions.Function3");
+        Class<?> fn4 = type("kotlin.jvm.functions.Function4");
         Class<?> vm = type(VIEW_MODEL);
+        if (!suspendLambda.isAssignableFrom(binder)) throw new IllegalStateException("Unexpected binder base type");
         Field model = field(binder, "$miuiVM");
         Field drip = field(binder, "$dripEndFlow");
         Field group = field(binder, "$mobileGroup");
         Field volte = field(binder, "$volte");
         Field label = field(binder, "label");
         if (volte.getType() != ImageView.class) throw new IllegalStateException("Unknown VoLTE view type");
+        if (!vm.isAssignableFrom(model.getType())) throw new IllegalStateException("Unknown mobile VM field type");
+        if (!flow.isAssignableFrom(drip.getType())) throw new IllegalStateException("Unknown dripEndFlow field type");
+        if (label.getType() != int.class) throw new IllegalStateException("Unknown coroutine label type");
         Class<?> wifiRule = type(BINDER + "$1");
         Class<?> satelliteRule = type(BINDER + "$2");
-        Constructor<?> collector = type(BINDER + "$3").getDeclaredConstructor(group.getType(), ImageView.class, continuation);
+        Class<?> collectorClass = type(BINDER + "$3");
+        if (!suspendLambda.isAssignableFrom(wifiRule) || !fn3.isAssignableFrom(wifiRule)) {
+            throw new IllegalStateException("Unexpected wifiRule lambda signature: " + wifiRule.getName());
+        }
+        wifiRule.getMethod("invoke", Object.class, Object.class, Object.class);
+        if (!suspendLambda.isAssignableFrom(satelliteRule) || !fn4.isAssignableFrom(satelliteRule)) {
+            throw new IllegalStateException("Unexpected satelliteRule lambda signature: " + satelliteRule.getName());
+        }
+        satelliteRule.getMethod("invoke", Object.class, Object.class, Object.class, Object.class);
+        if (!suspendLambda.isAssignableFrom(collectorClass) || !fn2.isAssignableFrom(collectorClass)) {
+            throw new IllegalStateException("Unexpected collector lambda signature: " + collectorClass.getName());
+        }
+        collectorClass.getMethod("invoke", Object.class, Object.class);
+        Constructor<?> collector = collectorClass.getDeclaredConstructor(group.getType(), ImageView.class, continuation);
         collector.setAccessible(true);
         // R8 dropped the lambdas' forwarding constructors; call SuspendLambda(arity, null) on them.
-        Constructor<?> lambda = type("kotlin.coroutines.jvm.internal.SuspendLambda").getDeclaredConstructor(int.class, continuation);
+        Constructor<?> lambda = suspendLambda.getDeclaredConstructor(int.class, continuation);
         Class<?> flowKt = type("kotlinx.coroutines.flow.FlowKt");
-        Method flowCombine = flowKt.getMethod("flowCombine", flow, flow, type("kotlin.jvm.functions.Function3"));
-        Method combine = flowKt.getMethod("combine", flow, flow, flow, type("kotlin.jvm.functions.Function4"));
-        Method collectLatest = flowKt.getMethod("collectLatest", flow, type("kotlin.jvm.functions.Function2"), continuation);
+        Method flowCombine = flowKt.getMethod("flowCombine", flow, flow, fn3);
+        Method combine = flowKt.getMethod("combine", flow, flow, flow, fn4);
+        Method collectLatest = flowKt.getMethod("collectLatest", flow, fn2, continuation);
         Method visibleGlobal = vm.getMethod("getVolteVisibleGlobal");
         Method satellite = vm.getMethod("getSatelliteVisible");
         Method visible = vm.getMethod("isVisible");
+        if (!flow.isAssignableFrom(visibleGlobal.getReturnType())
+                || !flow.isAssignableFrom(satellite.getReturnType())
+                || !flow.isAssignableFrom(visible.getReturnType())) {
+            throw new IllegalStateException("Unexpected ViewModel Flow return type");
+        }
         group.getType().getMethod("setChildVisible", View.class, boolean.class);
         Method throwOnFailure = type("kotlin.ResultKt").getMethod("throwOnFailure", Object.class);
         Object suspended = type("kotlin.coroutines.intrinsics.CoroutineSingletons").getField("COROUTINE_SUSPENDED").get(null);

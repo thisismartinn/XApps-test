@@ -2,6 +2,23 @@ plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.plugin.compose'
 }
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+def keystoreProperties = new Properties()
+def hasReleaseKeystore = false
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+    def storeFilePath = keystoreProperties.getProperty('storeFile')
+    if (storeFilePath) {
+        def resolvedStoreFile = rootProject.file(storeFilePath)
+        if (resolvedStoreFile.exists()
+                && keystoreProperties.getProperty('storePassword')
+                && keystoreProperties.getProperty('keyAlias')
+                && keystoreProperties.getProperty('keyPassword')) {
+            hasReleaseKeystore = true
+        }
+    }
+}
+
 android {
     namespace 'io.github.leekin2.xapps'
     compileSdk { version = release(37) }
@@ -15,19 +32,31 @@ android {
         ndk { abiFilters 'arm64-v8a' }
     }
     signingConfigs {
-        // The release key comes from the environment (CI secrets); without it the APK stays unsigned. Never commit a keystore.
-        release {
-            def path = System.getenv('XAPPS_KEYSTORE')
-            if (path) {
-                storeFile file(path)
+        // CI passes the release key through the environment (repository secrets); a local
+        // keystore.properties is used otherwise. Never commit a keystore.
+        if (System.getenv('XAPPS_KEYSTORE')) {
+            release {
+                storeFile file(System.getenv('XAPPS_KEYSTORE'))
                 storePassword System.getenv('XAPPS_KEYSTORE_PASSWORD')
                 keyAlias System.getenv('XAPPS_KEY_ALIAS')
                 keyPassword System.getenv('XAPPS_KEY_PASSWORD')
             }
+        } else if (hasReleaseKeystore) {
+            release {
+                storeFile rootProject.file(keystoreProperties.getProperty('storeFile'))
+                storePassword keystoreProperties.getProperty('storePassword')
+                keyAlias keystoreProperties.getProperty('keyAlias')
+                keyPassword keystoreProperties.getProperty('keyPassword')
+            }
         }
     }
     buildTypes {
-        release { if (System.getenv('XAPPS_KEYSTORE')) signingConfig signingConfigs.release; minifyEnabled true; shrinkResources true; proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro' }
+        release {
+            signingConfig((System.getenv('XAPPS_KEYSTORE') || hasReleaseKeystore) ? signingConfigs.release : signingConfigs.debug)
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     buildFeatures { compose true; buildConfig true }

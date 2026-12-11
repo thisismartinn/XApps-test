@@ -23,10 +23,11 @@ import org.luckypray.dexkit.wrap.DexMethod;
  * data folder, so only the first start after an update scans.
  */
 final class DexTargets implements AutoCloseable {
-    private static final int CACHE_SCHEMA = 1;
+    private static final int CACHE_SCHEMA = 5;
     private static volatile boolean nativeLoaded;
     private final String apkPath;
     private final ClassLoader loader;
+    private final String cachePrefix;
     private final File cache;
     private final Properties stored = new Properties();
     private DexKitBridge bridge;
@@ -36,15 +37,27 @@ final class DexTargets implements AutoCloseable {
         if (apkPath == null || apkPath.isEmpty()) throw new IOException("Security app APK unavailable");
         this.apkPath = apkPath;
         this.loader = loader;
-        cache = dataDir == null ? null : new File(dataDir, "xsecurity_targets.cache");
+        String proc = currentProcessSlug();
+        this.cachePrefix = "xsecurity_targets_" + proc;
+        cache = dataDir == null ? null : new File(dataDir, cachePrefix + ".cache");
         File apk = new File(apkPath);
-        String key = CACHE_SCHEMA + ":" + apkPath + ":" + apk.lastModified() + ":" + apk.length();
-        if (cache != null && cache.isFile() && cache.length() < 262144) {
+        String key = CACHE_SCHEMA + ":" + BuildConfig.VERSION_NAME + ":" + apkPath + ":" + apk.lastModified() + ":" + apk.length();
+        if (cache != null && cache.isFile() && cache.length() < 524288) {
             try (var input = Files.newInputStream(cache.toPath())) { stored.load(input); }
             catch (IOException | IllegalArgumentException invalid) { stored.clear(); }
         }
         if (!key.equals(stored.getProperty("apk"))) stored.clear();
         stored.setProperty("apk", key);
+    }
+
+    private static String currentProcessSlug() {
+        try {
+            String proc = android.app.Application.getProcessName();
+            if (proc != null && !proc.isEmpty()) {
+                return proc.replaceAll("[^a-zA-Z0-9._-]", "_");
+            }
+        } catch (Throwable ignored) { }
+        return "main";
     }
 
     /** Methods with this return type whose code uses all of {@code strings}. */
@@ -112,6 +125,7 @@ final class DexTargets implements AutoCloseable {
             } catch (ClassNotFoundException | LinkageError stale) {
                 classes.clear();
                 stored.remove("class:" + name);
+                dirty = true;
             }
         }
         if (bridge == null) {
@@ -120,12 +134,52 @@ final class DexTargets implements AutoCloseable {
         }
         List<String> names = new ArrayList<>();
         for (ClassData data : bridge.findClass(FindClass.create().matcher(ClassMatcher.create().usingStrings(List.of(strings))))) {
-            classes.add(data.getInstance(loader));
-            names.add(data.getName());
+            try {
+                classes.add(data.getInstance(loader));
+                names.add(data.getName());
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unresolvable) {
+                // Skip optional or stub classes that cannot be resolved in this ClassLoader.
+            }
         }
         stored.setProperty("class:" + name, String.join("\n", names));
         dirty = true;
         return classes;
+    }
+
+    /** First class whose code uses all of {@code strings}, or null if absent. */
+    Class<?> classUsing(String name, String... strings) throws ReflectiveOperationException {
+        List<Class<?>> found = classesUsing(name, strings);
+        return found.isEmpty() ? null : found.get(0);
+    }
+
+    /**
+     * Prefers a top-level class matching {@code strings}; if DexKit only matched an anonymous or
+     * nested helper class (e.g. {@code Foo$a}), climbs to its enclosing top-level class.
+     */
+    Class<?> outerClassUsing(String name, String... strings) throws ReflectiveOperationException {
+        List<Class<?>> found = classesUsing(name, strings);
+        if (found.isEmpty()) return null;
+        for (Class<?> c : found) {
+            if (!c.getName().contains("$")) return c;
+        }
+        Class<?> cur = found.get(0);
+        while (cur.getName().contains("$") && cur.getEnclosingClass() != null) {
+            cur = cur.getEnclosingClass();
+        }
+        return cur;
+    }
+
+    /** Methods inside {@code owner} matching return type, parameter count (-1 = any) and all {@code strings}. */
+    List<Method> inClassUsing(String name, Class<?> owner, String returnType, int paramCount, String... strings)
+            throws ReflectiveOperationException {
+        if (owner == null) return List.of();
+        return find(name, () -> {
+            MethodMatcher m = MethodMatcher.create().declaredClass(owner.getName());
+            if (returnType != null) m.returnType(returnType);
+            if (paramCount >= 0) m.paramCount(paramCount);
+            if (strings != null && strings.length > 0) m.usingStrings(List.of(strings));
+            return m;
+        });
     }
 
     private List<Method> find(String name, Query query) throws ReflectiveOperationException {
@@ -149,9 +203,13 @@ final class DexTargets implements AutoCloseable {
         List<String> descriptors = new ArrayList<>();
         for (MethodData data : bridge.findMethod(FindMethod.create().matcher(query.build()))) {
             if (!data.isMethod() || java.lang.reflect.Modifier.isAbstract(data.getModifiers())) continue;
-            Method method = data.getMethodInstance(loader);
-            methods.add(method);
-            descriptors.add(new DexMethod(method).serialize());
+            try {
+                Method method = data.getMethodInstance(loader);
+                methods.add(method);
+                descriptors.add(new DexMethod(method).serialize());
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unresolvable) {
+                // Skip methods whose declaring or parameter classes are absent on this build.
+            }
         }
         stored.setProperty(name, String.join("\n", descriptors));
         dirty = true;
@@ -172,7 +230,7 @@ final class DexTargets implements AutoCloseable {
             if (dirty && cache != null) {
                 File temporary = null;
                 try {
-                    temporary = File.createTempFile("xsecurity_targets", ".tmp", cache.getParentFile());
+                    temporary = File.createTempFile(cachePrefix, ".tmp", cache.getParentFile());
                     try (var output = Files.newOutputStream(temporary.toPath())) { stored.store(output, "XSecurity targets"); }
                     Files.move(temporary.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 } catch (IOException | RuntimeException unavailable) {

@@ -147,6 +147,7 @@ fun MiuixScreen(
     onSupport: () -> Unit,
     onRestore: () -> Unit,
     onEarthquake: () -> Unit,
+    onGoogleMount: (Boolean) -> Unit,
     /** Kept by the caller, so switching between the two looks stays on the same tab. */
     tab: Int,
     onTab: (Int) -> Unit
@@ -200,9 +201,18 @@ fun MiuixScreen(
                         Toggle(Icons.Rounded.Mic, t.heyGoogle, if (state.companion == CompanionState.NOT_MOUNTED) t.companionNotMountedHint else t.companion(state.companion),
                             state.features[FeaturePolicy.HEY_GOOGLE] == true, available && !state.busy,
                         ) { onSetting(FeaturePolicy.HEY_GOOGLE, it) }
+                        if (state.features[FeaturePolicy.HEY_GOOGLE] == true && state.companion.installed) {
+                            Toggle(Icons.Rounded.Sensors, t.heyGoogleDsp, t.heyGoogleDspSummary,
+                                state.features[FeaturePolicy.HEY_GOOGLE_DSP] != false, available && !state.busy
+                            ) { onSetting(FeaturePolicy.HEY_GOOGLE_DSP, it) }
+                        }
                         Toggle(Icons.Rounded.PowerSettingsNew, t.powerKey, t.powerKeySummary,
                             state.features[FeaturePolicy.POWER_KEY] == true, available && !state.busy
                         ) { onSetting(FeaturePolicy.POWER_KEY, it) }
+                        state.googleMountEnabled?.let { enabled ->
+                            Toggle(Icons.Rounded.PowerSettingsNew, t.googleMountTitle, t.googleMountSummary,
+                                enabled, !state.googleMountBusy, onChange = onGoogleMount)
+                        }
                     }
                     Group(t.groupSearch) {
                         // Circle to Search's own options fold under it, so the list stays short.
