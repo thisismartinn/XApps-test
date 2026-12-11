@@ -6,6 +6,11 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.PorterDuffColorFilter;
+import android.graphics.PorterDuff;
+import android.graphics.Canvas;
+import android.graphics.Bitmap;
 import android.graphics.Outline;
 import android.graphics.Path;
 import android.graphics.drawable.Drawable;
@@ -720,10 +725,16 @@ final class ReplyHooks {
             Class<?> contentView = Class.forName(SB + "notification.row.NotificationContentView", false, loader);
             Field contracted = contentView.getDeclaredField("mContractedChild");
             contracted.setAccessible(true);
+            Field[] children = {contracted, field(contentView, "mExpandedChild"), field(contentView, "mHeadsUpChild")};
+            int rightIcon = systemRes.getIdentifier("right_icon", "id", "android");
             Method measure = contentView.getDeclaredMethod("onMeasure", int.class, int.class);
             hook(measure).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                 try {
-                    if (contracted.get(chain.getThisObject()) instanceof View child) applyStripTrim(child, stripIds);
+                    Object self = chain.getThisObject();
+                    if (contracted.get(self) instanceof View child) applyStripTrim(child, stripIds);
+                    for (Field f : children) {
+                        if (f.get(self) instanceof View child) inkGlyphIcon(child, rightIcon);
+                    }
                 } catch (Throwable t) {
                     error("Collapsed strip check on measure failed", t);
                 }
@@ -733,6 +744,75 @@ final class ReplyHooks {
             error("Collapsed strip measure hook unavailable", t);
         }
         info("Action buttons: Xiaomi style for every notification");
+    }
+
+    /** View tag keys: an icon's glyph check (drawable and result) and the tint XNotify applied. */
+    private static final int TAG_GLYPH = 0x7f0f_5ee9;
+    private static final int TAG_GLYPH_TINT = 0x7f0f_5eea;
+
+    /**
+     * Apps draw one-colour glyphs (Maps' turn arrow) in the large icon slot in a colour picked from
+     * the system theme, while HyperOS picks the card's ink from the wallpaper: a black arrow on a
+     * dark card. Give such glyphs the card's ink; photos and avatars are left alone.
+     */
+    private static void inkGlyphIcon(View content, int rightIconId) {
+        if (rightIconId == 0 || !(content.findViewById(rightIconId) instanceof ImageView icon)) return;
+        Drawable d = icon.getDrawable();
+        int kind = 0;
+        if (d != null && icon.getVisibility() == View.VISIBLE) {
+            if (icon.getTag(TAG_GLYPH) instanceof Object[] cached && cached[0] == d) {
+                kind = (Integer) cached[1];
+            } else {
+                kind = glyphKind(d);
+                icon.setTag(TAG_GLYPH, new Object[] {d, kind});
+            }
+        }
+        boolean light = lightInk(icon, false);
+        int want = kind == 1 && light ? 0xFFFFFFFF : kind == 2 && !light ? 0xFF000000 : 0;
+        Object applied = icon.getTag(TAG_GLYPH_TINT);
+        if (want != 0) {
+            if (!Integer.valueOf(want).equals(applied)) {
+                icon.setColorFilter(new PorterDuffColorFilter(want, PorterDuff.Mode.SRC_IN));
+                icon.setTag(TAG_GLYPH_TINT, want);
+            }
+        } else if (applied != null) {
+            // Reused for another icon, or the card's ink changed: take the tint back off.
+            icon.clearColorFilter();
+            icon.setTag(TAG_GLYPH_TINT, null);
+        }
+    }
+
+    /** 1 for a dark one-colour glyph on transparency, 2 for a light one, 0 for anything else. */
+    private static int glyphKind(Drawable d) {
+        final int size = 32;
+        Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Rect bounds = new Rect(d.getBounds());
+        try {
+            d.setBounds(0, 0, size, size);
+            d.draw(new Canvas(bitmap));
+        } finally {
+            d.setBounds(bounds);
+        }
+        int clear = 0, dark = 0, light = 0, other = 0;
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                int c = bitmap.getPixel(x, y);
+                if (Color.alpha(c) < 96) { clear++; continue; }
+                int r = Color.red(c), g = Color.green(c), b = Color.blue(c);
+                int max = Math.max(r, Math.max(g, b)), min = Math.min(r, Math.min(g, b));
+                if (max - min > 40) other++;
+                else if (max < 80) dark++;
+                else if (min > 200) light++;
+                else other++;
+            }
+        }
+        bitmap.recycle();
+        int solid = size * size - clear;
+        // A glyph is mostly see-through with a real shape, and nearly all of it one shade.
+        if (clear < size * size * 15 / 100 || solid < size * size * 3 / 100) return 0;
+        if (dark >= solid * 95 / 100) return 1;
+        if (light >= solid * 95 / 100) return 2;
+        return 0;
     }
 
     /** View tag key: the set of buttons XNotify last styled in a row (an id from the framework's range). */
